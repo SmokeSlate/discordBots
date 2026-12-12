@@ -1047,8 +1047,50 @@ def _support_chat_authorized(request: web.Request) -> bool:
     return bool(configured and provided and hmac.compare_digest(provided, configured))
 
 
+def _revision_authorized(request: web.Request) -> bool:
+    # The visitor gateway cannot create threads or choose Discord IDs.
+    secret = _support_chat_bridge_key()
+    if not secret:
+        return False
+    derived = hmac.digest(secret.encode(), b"bss-visitor-revisions-v1", "sha256").hex()
+    return hmac.compare_digest(request.headers.get("Authorization", ""), "Bearer " + derived)
+
+
+async def _find_support_thread(parent_id: int, conversation_id: str) -> Optional[int]:
+    key = "support-thread-" + conversation_id
+    known = read_json(key, dict).get("id")
+    if known:
+        return known
+    # Older threads predate the lookup table. Verify the bot-authored starter
+    # instead of relying on the (editable) thread name alone.
+    parent = bot.get_channel(parent_id) or await bot.fetch_channel(parent_id)
+    if not isinstance(parent, discord.TextChannel):
+        return None
+
+    async def matches(thread):
+        if thread.owner_id != bot.user.id or not thread.name.endswith("-" + conversation_id[-8:]):
+            return False
+        try:
+            starter = await parent.fetch_message(thread.id)
+        except discord.NotFound:
+            return False
+        return (starter.author.id == bot.user.id and
+                f"Chat ID: `{conversation_id}`" in starter.content.splitlines())
+
+    for thread in parent.threads:
+        if await matches(thread):
+            write_json(key, {"id": thread.id})
+            return thread.id
+    async for thread in parent.archived_threads(limit=100):
+        if await matches(thread):
+            write_json(key, {"id": thread.id})
+            return thread.id
+    return None
+
+
 async def support_chat_relay_message(request: web.Request) -> web.Response:
-    if not _support_chat_authorized(request):
+    visitor_update = request.method == "PUT" and _revision_authorized(request)
+    if not visitor_update and not _support_chat_authorized(request):
         return web.json_response({"error": "Unauthorized"}, status=401)
     if not bot.is_ready():
         return web.json_response({"error": "SmokeBot is not ready"}, status=503)
@@ -1070,12 +1112,25 @@ async def support_chat_relay_message(request: web.Request) -> web.Response:
         return web.json_response({"error": "Discord messages cannot exceed 2000 characters"}, status=400)
 
     if request.method == "PUT":
-        if not configured_channel_id or not thread_id:
-            return web.json_response({"error": "A configured support thread is required"}, status=400)
+        if not configured_channel_id:
+            return web.json_response({"error": "Support channel is not configured"}, status=503)
         try:
             validate_sync(payload)
         except ValueError as exc:
             return web.json_response({"error": str(exc)}, status=400)
+        if visitor_update:
+            conversation_id = payload.get("conversationId")
+            if (thread_id or not isinstance(conversation_id, str)
+                    or not re.fullmatch(r"[A-Za-z0-9-]{6,36}", conversation_id)
+                    or not payload.get("originalChunks")
+                    or not payload["originalChunks"][0].startswith("**User · ")
+                    or not payload["chunks"][0].startswith(
+                        "[DELETE] **User · " if payload.get("deleted") else "**User · "
+                    )):
+                return web.json_response({"error": "A web conversation is required"}, status=400)
+            thread_id = await _find_support_thread(configured_channel_id, conversation_id)
+        if not thread_id:
+            return web.json_response({"error": "Support thread not found"}, status=404)
 
     thread: Optional[discord.Thread] = None
     starter_message_id: Optional[int] = None
@@ -1110,6 +1165,9 @@ async def support_chat_relay_message(request: web.Request) -> web.Response:
                 auto_archive_duration=resolve_archive_duration(1440),
             )
             starter_message_id = starter.id
+            match = re.search(r"^Chat ID: `([A-Za-z0-9-]{6,36})`$", starter_content, re.MULTILINE)
+            if match:
+                write_json("support-thread-" + match.group(1), {"id": thread.id})
         except discord.Forbidden:
             return web.json_response({"error": "SmokeBot is missing channel or thread permissions"}, status=403)
         except discord.HTTPException as exc:
@@ -1122,6 +1180,8 @@ async def support_chat_relay_message(request: web.Request) -> web.Response:
                 thread, payload, bot.user.id, discord.AllowedMentions.none(),
                 read_json, write_json, discord.NotFound,
             )
+        except LookupError:
+            return web.json_response({"error": "Original message pending"}, status=409)
         except discord.Forbidden:
             return web.json_response({"error": "Cannot update this support thread"}, status=403)
         except discord.HTTPException:

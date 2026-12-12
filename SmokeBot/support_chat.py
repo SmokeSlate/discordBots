@@ -1,6 +1,7 @@
 """Keep one set of Discord message IDs for each web message, including edits."""
 import asyncio
 import re
+import time
 from datetime import datetime, timezone
 from weakref import WeakValueDictionary
 
@@ -33,6 +34,9 @@ async def _legacy_ids(thread, bot_id, created_at, original):
         group = posts[index:index + len(original)]
         if [post.content for post in group] == original:
             matches.append([post.id for post in group])
+    if not matches and time.time() * 1000 - created_at < 15000:
+        # The initial POST can still be in flight when a visitor edits immediately.
+        raise LookupError("Original message is not visible yet")
     return matches[0] if len(matches) == 1 else []
 
 
@@ -45,7 +49,7 @@ async def sync_message(thread, payload, bot_id, mentions, read, write, not_found
         # A delayed create or edit must never restore a deleted message.
         if state.get("deleted") and not deleted:
             return state["ids"]
-        if revision < state.get("revision", 0) or (
+        if (revision < state.get("revision", 0) and not deleted) or (
             revision == state.get("revision") and state.get("complete")
             and deleted == state.get("deleted")
         ):
