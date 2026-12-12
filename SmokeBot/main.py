@@ -33,10 +33,12 @@ try:
     from .auto_update import apply_git_update, get_git_update_status
     from .storage import migrate_legacy_json_files, read_json, write_json
     from .chat_utils import get_or_create_message_thread, resolve_archive_duration
+    from .support_chat import sync_message, validate_sync
 except ImportError:
     from auto_update import apply_git_update, get_git_update_status
     from storage import migrate_legacy_json_files, read_json, write_json
     from chat_utils import get_or_create_message_thread, resolve_archive_duration
+    from support_chat import sync_message, validate_sync
 
 # =====================================================
 # Token Loader
@@ -1056,6 +1058,8 @@ async def support_chat_relay_message(request: web.Request) -> web.Response:
     except (json.JSONDecodeError, ValueError):
         return web.json_response({"error": "Invalid JSON"}, status=400)
 
+    if not isinstance(payload, dict):
+        return web.json_response({"error": "JSON object required"}, status=400)
     configured_channel_id = _support_chat_channel_id()
     thread_id = str(payload.get("threadId") or "").strip()
     content = str(payload.get("content") or "").strip()
@@ -1064,6 +1068,14 @@ async def support_chat_relay_message(request: web.Request) -> web.Response:
 
     if len(content) > 2000 or len(starter_content) > 2000:
         return web.json_response({"error": "Discord messages cannot exceed 2000 characters"}, status=400)
+
+    if request.method == "PUT":
+        if not configured_channel_id or not thread_id:
+            return web.json_response({"error": "A configured support thread is required"}, status=400)
+        try:
+            validate_sync(payload)
+        except ValueError as exc:
+            return web.json_response({"error": str(exc)}, status=400)
 
     thread: Optional[discord.Thread] = None
     starter_message_id: Optional[int] = None
@@ -1103,6 +1115,19 @@ async def support_chat_relay_message(request: web.Request) -> web.Response:
         except discord.HTTPException as exc:
             logger.exception("SmokeBot could not create a support-chat thread")
             return web.json_response({"error": f"Discord rejected the thread request: {exc}"}, status=502)
+
+    if request.method == "PUT":
+        try:
+            ids = await sync_message(
+                thread, payload, bot.user.id, discord.AllowedMentions.none(),
+                read_json, write_json, discord.NotFound,
+            )
+        except discord.Forbidden:
+            return web.json_response({"error": "Cannot update this support thread"}, status=403)
+        except discord.HTTPException:
+            logger.exception("Could not sync a support-chat message")
+            return web.json_response({"error": "Discord update failed"}, status=502)
+        return web.json_response({"ok": True, "messageIds": [str(item) for item in ids]})
 
     if content:
         try:
@@ -1484,6 +1509,7 @@ async def start_script_manager_api():
     app.router.add_put("/api/script-triggers/{guild_id}/{name}", script_api_upsert_trigger)
     app.router.add_delete("/api/script-triggers/{guild_id}/{name}", script_api_delete_trigger)
     app.router.add_post("/api/support-chat/messages", support_chat_relay_message)
+    app.router.add_put("/api/support-chat/messages", support_chat_relay_message)
 
     script_api_runner = web.AppRunner(app)
     await script_api_runner.setup()

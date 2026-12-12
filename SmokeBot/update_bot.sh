@@ -12,6 +12,7 @@ SCRIPT_FILES=(
   "storage.py"
   "auto_update.py"
   "chat_utils.py"
+  "support_chat.py"
 )
 
 cd "$BOT_DIR"
