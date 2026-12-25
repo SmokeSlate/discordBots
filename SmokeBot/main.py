@@ -10,18 +10,21 @@
 import asyncio
 import base64
 import builtins
+import copy
 import hmac
 import json
 import logging
 import os
 import random
+import secrets
 import re
 import sys
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
 from typing import Any, Dict, List, Optional, Tuple
 
 import discord
@@ -67,6 +70,8 @@ script_api_runner: Optional[web.AppRunner] = None
 script_api_sites: List[web.BaseSite] = []
 script_api_lock = asyncio.Lock()
 discord_token_cache: Dict[str, Tuple[float, dict]] = {}
+oauth_states: Dict[str, Tuple[float, str]] = {}
+OAUTH_STATE_COOKIE = "smokebot_oauth_state"
 
 reaction_roles = {}
 ticket_data = {}
@@ -77,6 +82,10 @@ giveaways = {}
 script_triggers = {}
 auto_update_task = None
 auto_update_lock = asyncio.Lock()
+giveaway_completion_lock = asyncio.Lock()
+giveaway_tasks = {}
+pin_lock = asyncio.Lock()
+autoreply_pending = set()
 
 ALLOWED_SCRIPT_GUILDS = {1385295315245989999, 1102679144178921522}
 TRUSTED_SCRIPT_USER_ID = 823654955025956895
@@ -137,12 +146,40 @@ def save_giveaways():
 # Giveaway Helpers and Views
 # =====================================================
 
+def parse_utc_timestamp(value):
+    dt = datetime.fromisoformat(value) if value else datetime.now(timezone.utc)
+    return dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt.astimezone(timezone.utc)
+
+
+def timeout_deadline(minutes):
+    if not 0 <= minutes <= 28 * 24 * 60:
+        raise ValueError("Timeout must be between 0 and 40320 minutes")
+    return datetime.now(timezone.utc) + timedelta(minutes=minutes) if minutes else None
+
+
+async def send_paginated_embed(interaction, source):
+    pages = []
+    page = discord.Embed(title=source.title, color=source.color)
+    for field in source.fields:
+        name, value = str(field.name)[:256] or "-", str(field.value)[:1024] or "-"
+        if len(page.fields) >= 25 or len(page) + len(name) + len(value) > 5800:
+            pages.append(page)
+            page = discord.Embed(title=source.title, color=source.color)
+        page.add_field(name=name, value=value, inline=field.inline)
+    pages.append(page)
+    for index, page in enumerate(pages):
+        if index == 0:
+            await interaction.response.send_message(embed=page, ephemeral=True)
+        else:
+            await interaction.followup.send(embed=page, ephemeral=True)
+
+
 def build_giveaway_embed(data: dict) -> discord.Embed:
     ended = data.get("ended", False)
     try:
-        end_dt = datetime.fromisoformat(data.get("end_time", datetime.utcnow().isoformat()))
+        end_dt = parse_utc_timestamp(data.get("end_time"))
     except ValueError:
-        end_dt = datetime.utcnow()
+        end_dt = datetime.now(timezone.utc)
     end_ts = int(end_dt.timestamp())
 
     color = discord.Color.red() if ended else discord.Color.blurple()
@@ -218,70 +255,85 @@ async def update_giveaway_message(giveaway_id: str):
 
 
 async def conclude_giveaway(giveaway_id: str):
-    data = giveaways.get(giveaway_id)
-    if not data or data.get("ended"):
-        return
+    async with giveaway_completion_lock:
+        data = giveaways.get(giveaway_id)
+        if not data or data.get("ended"):
+            return
 
-    channel_id = data.get("channel_id")
-    try:
-        channel_id_int = int(channel_id)
-    except (TypeError, ValueError):
-        channel_id_int = None
-
-    channel = bot.get_channel(channel_id_int) if channel_id_int else None
-    if channel is None and channel_id_int:
+        channel_id = data.get("channel_id")
         try:
-            channel = await bot.fetch_channel(channel_id_int)
-        except (discord.NotFound, discord.Forbidden, discord.HTTPException):
-            channel = None
+            channel_id_int = int(channel_id)
+        except (TypeError, ValueError):
+            channel_id_int = None
 
-    message = None
-    if channel is not None:
-        try:
-            message = await channel.fetch_message(int(giveaway_id))
-        except (discord.NotFound, discord.HTTPException):
-            message = None
+        channel = bot.get_channel(channel_id_int) if channel_id_int else None
+        if channel is None and channel_id_int:
+            try:
+                channel = await bot.fetch_channel(channel_id_int)
+            except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+                channel = None
 
-    participants = data.get("participants", [])
-    winner_count = max(1, int(data.get("winner_count", 1)))
-    if len(participants) < winner_count:
-        winner_count = len(participants)
+        message = None
+        if channel is not None:
+            try:
+                message = await channel.fetch_message(int(giveaway_id))
+            except (discord.NotFound, discord.HTTPException):
+                message = None
 
-    if winner_count > 0:
-        winners = random.sample(participants, k=winner_count)
-    else:
-        winners = []
+        participants = data.get("participants", [])
+        winner_count = max(1, int(data.get("winner_count", 1)))
+        if len(participants) < winner_count:
+            winner_count = len(participants)
 
-    data["ended"] = True
-    data["final_winners"] = winners
-    save_giveaways()
+        if winner_count > 0:
+            winners = random.sample(participants, k=winner_count)
+        else:
+            winners = []
 
-    if message is not None:
-        try:
-            await message.edit(embed=build_giveaway_embed(data), view=GiveawayJoinView(giveaway_id, disabled=True))
-        except discord.HTTPException:
-            pass
+        data["ended"] = True
+        data["final_winners"] = winners
+        save_giveaways()
 
-    if channel is not None:
-        try:
-            if winners:
-                mentions = ", ".join(f"<@{wid}>" for wid in winners)
-                announcement = (
-                    f"🎉 Giveaway ended for **{data.get('prize', 'a prize')}**!\n"
-                    f"Winners: {mentions}"
-                )
-                host_id = data.get("host_id")
-                if host_id:
-                    announcement += f"\nHosted by <@{host_id}>"
-            else:
-                announcement = f"😕 Giveaway for **{data.get('prize', 'a prize')}** ended with no valid entries."
+        if message is not None:
+            try:
+                await message.edit(embed=build_giveaway_embed(data), view=GiveawayJoinView(giveaway_id, disabled=True))
+            except discord.HTTPException:
+                pass
 
-            if message is not None:
-                announcement += f"\n{message.jump_url}"
+        if channel is not None:
+            try:
+                if winners:
+                    mentions = ", ".join(f"<@{wid}>" for wid in winners)
+                    announcement = (
+                        f"🎉 Giveaway ended for **{data.get('prize', 'a prize')}**!\n"
+                        f"Winners: {mentions}"
+                    )
+                    host_id = data.get("host_id")
+                    if host_id:
+                        announcement += f"\nHosted by <@{host_id}>"
+                else:
+                    announcement = f"😕 Giveaway for **{data.get('prize', 'a prize')}** ended with no valid entries."
 
-            await channel.send(announcement)
-        except (discord.Forbidden, discord.HTTPException):
-            pass
+                if message is not None:
+                    announcement += f"\n{message.jump_url}"
+
+                await channel.send(announcement)
+            except (discord.Forbidden, discord.HTTPException):
+                pass
+
+
+def queue_giveaway_end(giveaway_id):
+    task = giveaway_tasks.get(giveaway_id)
+    if task is None or task.done():
+        task = asyncio.create_task(schedule_giveaway_end(giveaway_id))
+        giveaway_tasks[giveaway_id] = task
+        def finished(completed):
+            if giveaway_tasks.get(giveaway_id) is completed:
+                giveaway_tasks.pop(giveaway_id, None)
+            if not completed.cancelled() and completed.exception():
+                logger.error("Giveaway scheduling failed for %s", giveaway_id, exc_info=completed.exception())
+        task.add_done_callback(finished)
+    return task
 
 
 async def schedule_giveaway_end(giveaway_id: str):
@@ -291,11 +343,11 @@ async def schedule_giveaway_end(giveaway_id: str):
         return
 
     try:
-        end_dt = datetime.fromisoformat(data.get("end_time", datetime.utcnow().isoformat()))
+        end_dt = parse_utc_timestamp(data.get("end_time"))
     except ValueError:
-        end_dt = datetime.utcnow()
+        end_dt = datetime.now(timezone.utc)
 
-    delay = (end_dt - datetime.utcnow()).total_seconds()
+    delay = (end_dt - datetime.now(timezone.utc)).total_seconds()
     if delay > 0:
         await asyncio.sleep(delay)
 
@@ -458,7 +510,7 @@ def parse_duration_string(raw: Optional[str]) -> Tuple[Optional[int], Optional[s
 
     total = 0
     matches = list(re.finditer(r"(\d+)([smhdw])", text))
-    if not matches:
+    if not matches or not re.fullmatch(r"(?:[0-9]+[smhdw]\s*)+", text):
         return None, "Use formats like 30s, 5m, 2h, 1d, or 1w (combinable)."
 
     for match in matches:
@@ -749,8 +801,8 @@ def determine_autoreply_cooldown_bucket(entry: dict, message: discord.Message) -
         thread_id = getattr(message.channel, "id", None)
         bucket = f"thread:{thread_id}" if thread_id else f"channel:{message.channel.id}"
     elif scope == "role":
-        roles = member_role_ids(message.author)
-        primary = roles[0] if roles else "norole"
+        top_role = getattr(message.author, "top_role", None)
+        primary = str(top_role.id) if top_role and top_role.id != message.guild.id else "norole"
         bucket = f"role:{message.guild.id}:{primary}"
     else:
         bucket = f"guild:{message.guild.id}"
@@ -762,10 +814,10 @@ def autoreply_on_cooldown(guild_id: str, name: str, bucket: Optional[str], secon
     if not bucket or seconds <= 0:
         return False
 
-    now = datetime.utcnow().timestamp()
+    now = time.monotonic()
     trigger_cooldowns = autoreply_cooldowns.setdefault(guild_id, {}).setdefault(name, {})
     last = trigger_cooldowns.get(bucket)
-    if last and now - last < seconds:
+    if last is not None and now - last < seconds:
         return True
     return False
 
@@ -774,7 +826,7 @@ def mark_autoreply_cooldown(guild_id: str, name: str, bucket: Optional[str]):
     if not bucket:
         return
     trigger_cooldowns = autoreply_cooldowns.setdefault(guild_id, {}).setdefault(name, {})
-    trigger_cooldowns[bucket] = datetime.utcnow().timestamp()
+    trigger_cooldowns[bucket] = time.monotonic()
 
 
 async def render_auto_reply_content(
@@ -797,7 +849,7 @@ async def render_auto_reply_content(
     return content
 
 
-async def dispatch_auto_reply(
+async def _deliver_auto_reply(
     message: discord.Message,
     name: str,
     entry: dict,
@@ -810,10 +862,6 @@ async def dispatch_auto_reply(
         return False
 
     gid = str(message.guild.id)
-    bucket, seconds = determine_autoreply_cooldown_bucket(entry, message)
-    if autoreply_on_cooldown(gid, name, bucket, seconds):
-        return False
-
     snippet_trigger = str(entry.get("snippet") or "").strip()
     if snippet_trigger:
         guild_snippets = snippets.get(gid, {})
@@ -829,8 +877,6 @@ async def dispatch_auto_reply(
                 args,
                 delete_trigger=False,
             )
-            if handled:
-                mark_autoreply_cooldown(gid, name, bucket)
             return handled
 
     content = await render_auto_reply_content(message, entry, match)
@@ -851,8 +897,29 @@ async def dispatch_auto_reply(
     except discord.HTTPException:
         return False
 
-    mark_autoreply_cooldown(gid, name, bucket)
     return True
+
+
+async def dispatch_auto_reply(message, name, entry, match):
+    if not message.guild:
+        return False
+    gid = str(message.guild.id)
+    bucket, seconds = determine_autoreply_cooldown_bucket(entry, message)
+    key = (gid, name, bucket)
+    reserved = bool(bucket and seconds > 0)
+    if reserved:
+        if key in autoreply_pending or autoreply_on_cooldown(gid, name, bucket, seconds):
+            return False
+        # No await between checking and reserving. Failed deliveries release the bucket.
+        autoreply_pending.add(key)
+    try:
+        delivered = await _deliver_auto_reply(message, name, entry, match)
+        if delivered and reserved:
+            mark_autoreply_cooldown(gid, name, bucket)
+        return delivered
+    finally:
+        if reserved:
+            autoreply_pending.discard(key)
 
 # =====================================================
 # Script Triggers (Python snippets)
@@ -907,7 +974,7 @@ def load_script_triggers():
                 normalized_channels = []
                 for channel_id in channel_ids:
                     try:
-                        normalized_channels.append(int(channel_id))
+                        normalized_channels.append(str(int(channel_id)))
                     except (TypeError, ValueError):
                         continue
                 if normalized_channels != channel_ids:
@@ -976,16 +1043,7 @@ def _script_manager_is_allowed_return_url(url: str) -> bool:
         allowed = urllib.parse.urlparse(_script_manager_site_origin())
     except Exception:
         return False
-    return parsed.scheme in {"http", "https"} and parsed.netloc == allowed.netloc
-
-
-def _script_manager_encode_state(return_url: str) -> str:
-    return base64.urlsafe_b64encode(return_url.encode("utf-8")).decode("ascii")
-
-
-def _script_manager_decode_state(state: str) -> str:
-    padded = state + "=" * (-len(state) % 4)
-    return base64.urlsafe_b64decode(padded.encode("ascii")).decode("utf-8")
+    return allowed.scheme in {"http", "https"} and parsed.scheme == allowed.scheme and parsed.netloc == allowed.netloc
 
 
 def _script_api_response_headers(request: web.Request) -> Dict[str, str]:
@@ -1320,6 +1378,8 @@ async def _script_api_can_manage_guild(request: web.Request, guild_id: str) -> T
         return False, error or "Unauthorized"
 
     if identity:
+        if str(identity.get("id")) != str(TRUSTED_SCRIPT_USER_ID):
+            return False, "Only the configured host operator can manage Python scripts"
         member = await _script_api_get_member_for_guild(str(identity.get("id") or ""), guild_id)
         if member is None:
             return False, "You do not have access to this server"
@@ -1338,21 +1398,37 @@ def _script_api_guild_allowed(guild_id: str) -> bool:
 
 
 def _sanitize_script_entry(payload: dict) -> dict:
-    entry = ensure_script_trigger_defaults(payload if isinstance(payload, dict) else {})
-    channel_ids = entry.get("channel_ids") or []
-    valid_channel_ids = []
-    for channel_id in channel_ids:
+    if not isinstance(payload, dict):
+        raise ValueError("Script payload must be an object")
+    entry = ensure_script_trigger_defaults(dict(payload))
+    events = {"message", "message_all", "reply", "reaction_add", "reaction_remove", "member_join", "member_leave"}
+    if entry["event"] not in events or entry["match_type"] not in {"contains", "exact", "regex"}:
+        raise ValueError("Unsupported event or match type")
+    if not isinstance(entry["enabled"], bool):
+        raise ValueError("enabled must be a boolean")
+    if not isinstance(entry["code"], str) or not entry["code"].strip():
+        raise ValueError("Code cannot be empty")
+    if not isinstance(entry["pattern"], str):
+        raise ValueError("Pattern must be text")
+    if entry["event"] in {"message", "reply", "reaction_add", "reaction_remove"} and not entry["pattern"]:
+        raise ValueError("Pattern is required for this event")
+    if entry["match_type"] == "regex":
         try:
-            valid_channel_ids.append(int(channel_id))
-        except (TypeError, ValueError):
-            continue
-    entry["channel_ids"] = list(dict.fromkeys(valid_channel_ids))
-    entry["code"] = str(entry.get("code") or "")
-    entry["pattern"] = str(entry.get("pattern") or "")
-    entry["event"] = str(entry.get("event") or "message")
-    entry["match_type"] = str(entry.get("match_type") or "contains")
-    entry["enabled"] = bool(entry.get("enabled", True))
+            re.compile(entry["pattern"])
+        except re.error as exc:
+            raise ValueError(f"Invalid regex: {exc}") from exc
+    channels = entry["channel_ids"]
+    if not isinstance(channels, list):
+        raise ValueError("channel_ids must be an array of decimal strings")
+    if any(not isinstance(channel, str) or not re.fullmatch(r"[1-9][0-9]{0,19}", channel) or int(channel) > 2**64 - 1 for channel in channels):
+        raise ValueError("channel_ids must contain valid decimal snowflake strings")
+    entry["channel_ids"] = list(dict.fromkeys(channels))
+    entry["operator_id"] = str(TRUSTED_SCRIPT_USER_ID)
     return entry
+
+
+def _script_entry_for_api(entry: dict) -> dict:
+    return {**entry, "channel_ids": [str(channel) for channel in entry.get("channel_ids", [])]}
 
 
 async def script_api_options(_request: web.Request) -> web.Response:
@@ -1379,6 +1455,12 @@ async def script_auth_login(request: web.Request) -> web.Response:
     if not client_id:
         return web.Response(text="Discord client id is not configured.", status=500)
 
+    now = time.monotonic()
+    for key, (expires, _) in list(oauth_states.items()):
+        if expires <= now:
+            del oauth_states[key]
+    state = secrets.token_urlsafe(32)
+    oauth_states[state] = (now + 600, return_to)
     auth_url = urllib.parse.urlparse("https://discord.com/oauth2/authorize")
     query = urllib.parse.urlencode(
         {
@@ -1387,10 +1469,18 @@ async def script_auth_login(request: web.Request) -> web.Response:
             "redirect_uri": _script_manager_callback_url(),
             "scope": "identify",
             "prompt": "consent",
-            "state": _script_manager_encode_state(return_to),
+            "state": state,
         }
     )
-    raise web.HTTPFound(f"{auth_url.scheme}://{auth_url.netloc}{auth_url.path}?{query}")
+    response = web.HTTPFound(f"{auth_url.scheme}://{auth_url.netloc}{auth_url.path}?{query}")
+    response.set_cookie(OAUTH_STATE_COOKIE, state, max_age=600, httponly=True, secure=True,
+                        samesite="Lax", path="/api/script-auth/callback")
+    raise response
+
+
+def _exchange_discord_code(token_request):
+    with urllib.request.urlopen(token_request, timeout=10) as response:
+        return json.loads(response.read().decode("utf-8", errors="replace"))
 
 
 async def script_auth_callback(request: web.Request) -> web.Response:
@@ -1398,13 +1488,15 @@ async def script_auth_callback(request: web.Request) -> web.Response:
     state = request.query.get("state", "").strip()
     error = request.query.get("error", "").strip()
 
-    try:
-        return_to = _script_manager_decode_state(state) if state else _script_manager_default_return_url()
-    except Exception:
-        return_to = _script_manager_default_return_url()
-
+    cookie_state = request.cookies.get(OAUTH_STATE_COOKIE, "")
+    if not state or not cookie_state or not hmac.compare_digest(state, cookie_state):
+        return web.Response(text="Invalid OAuth state. Start sign-in again.", status=400)
+    saved = oauth_states.pop(state, None)
+    if saved is None or saved[0] <= time.monotonic():
+        return web.Response(text="Expired or already used OAuth state. Start sign-in again.", status=400)
+    return_to = saved[1]
     if not _script_manager_is_allowed_return_url(return_to):
-        return_to = _script_manager_default_return_url()
+        return web.Response(text="Invalid return URL", status=400)
 
     if error:
         raise web.HTTPFound(f"{return_to}#oauth_error={urllib.parse.quote(error)}")
@@ -1443,11 +1535,9 @@ async def script_auth_callback(request: web.Request) -> web.Response:
     )
 
     try:
-        with urllib.request.urlopen(token_request, timeout=10) as response:
-            payload = json.loads(response.read().decode("utf-8", errors="replace"))
+        payload = await asyncio.to_thread(_exchange_discord_code, token_request)
     except urllib.error.HTTPError as exc:
-        body = exc.read().decode("utf-8", errors="replace")
-        logger.warning("Discord token exchange failed with status %s: %s", exc.code, body or "<empty body>")
+        logger.warning("Discord token exchange failed with status %s", exc.code)
         raise web.HTTPFound(f"{return_to}#oauth_error={urllib.parse.quote('token_exchange_failed')}")
     except Exception:
         logger.exception("Discord token exchange failed unexpectedly.")
@@ -1467,7 +1557,9 @@ async def script_auth_callback(request: web.Request) -> web.Response:
             "expires_in": expires_in,
         }
     )
-    raise web.HTTPFound(f"{return_to}#{fragment}")
+    response = web.HTTPFound(f"{return_to}#{fragment}")
+    response.del_cookie(OAUTH_STATE_COOKIE, path="/api/script-auth/callback")
+    raise response
 
 
 async def script_api_get_triggers(request: web.Request) -> web.Response:
@@ -1476,7 +1568,7 @@ async def script_api_get_triggers(request: web.Request) -> web.Response:
     if not allowed:
         return _script_api_response(request, {"error": error}, status=403 if error and "Unauthorized" not in error else 401)
 
-    return _script_api_response(request, {"guild_id": guild_id, "triggers": script_triggers.get(guild_id, {})})
+    return _script_api_response(request, {"guild_id": guild_id, "triggers": {name: _script_entry_for_api(entry) for name, entry in script_triggers.get(guild_id, {}).items()}})
 
 
 async def script_api_upsert_trigger(request: web.Request) -> web.Response:
@@ -1493,7 +1585,10 @@ async def script_api_upsert_trigger(request: web.Request) -> web.Response:
     except json.JSONDecodeError:
         return _script_api_response(request, {"error": "Invalid JSON payload"}, status=400)
 
-    entry = _sanitize_script_entry(body)
+    try:
+        entry = _sanitize_script_entry(body)
+    except (ValueError, TypeError) as exc:
+        return _script_api_response(request, {"error": str(exc)}, status=400)
     async with script_api_lock:
         guild_triggers = script_triggers.setdefault(guild_id, {})
         guild_triggers[trigger_name] = entry
@@ -1528,6 +1623,8 @@ async def script_api_list_manageable_guilds(request: web.Request) -> web.Respons
 
     manageable = []
     user_id = str((identity or {}).get("id") or "").strip()
+    if user_id != str(TRUSTED_SCRIPT_USER_ID):
+        return _script_api_response(request, {"guilds": []})
     for guild in bot.guilds:
         guild_id = str(guild.id)
         if not user_id:
@@ -1604,10 +1701,10 @@ def message_trigger_match(entry: dict, message: discord.Message) -> Optional[re.
 
     match_type = str(entry.get("match_type") or "contains").lower()
     if match_type == "exact":
-        return re.match(r"^.*$", message.content) if message.content == pattern else None
+        return re.match(r"^.*$", message.content, re.DOTALL) if message.content == pattern else None
 
     if match_type == "contains":
-        return re.match(r"^.*$", message.content) if pattern in message.content else None
+        return re.match(r"^.*$", message.content, re.DOTALL) if pattern in message.content else None
 
     try:
         return re.search(pattern, message.content)
@@ -1622,10 +1719,10 @@ def trigger_match_text(entry: dict, text: str) -> Optional[re.Match]:
 
     match_type = str(entry.get("match_type") or "contains").lower()
     if match_type == "exact":
-        return re.match(r"^.*$", text) if text == pattern else None
+        return re.match(r"^.*$", text, re.DOTALL) if text == pattern else None
 
     if match_type == "contains":
-        return re.match(r"^.*$", text) if pattern in text else None
+        return re.match(r"^.*$", text, re.DOTALL) if pattern in text else None
 
     try:
         return re.search(pattern, text)
@@ -1686,7 +1783,7 @@ async def run_script_trigger(
     user: Optional[discord.abc.User] = None,
     member: Optional[discord.Member] = None,
 ) -> bool:
-    if not guild or not entry.get("enabled", True):
+    if not guild or not entry.get("enabled", True) or entry.get("operator_id") != str(TRUSTED_SCRIPT_USER_ID):
         return False
 
     code = str(entry.get("code") or "").strip()
@@ -1954,10 +2051,10 @@ async def run_script_trigger(
         if not member:
             return None
 
-        if minutes_int <= 0:
-            until = None
-        else:
-            until = datetime.utcnow() + timedelta(minutes=minutes_int)
+        try:
+            until = timeout_deadline(minutes_int)
+        except ValueError:
+            return None
 
         try:
             await member.timeout(until, reason=str(reason))
@@ -2596,63 +2693,8 @@ async def run_script_trigger(
     def rename_thread(new_name: str):
         return _schedule(_rename_thread_async(new_name))
 
-    safe_builtins = {
-        "str": str,
-        "int": int,
-        "float": float,
-        "bool": bool,
-        "len": len,
-        "range": range,
-        "min": min,
-        "max": max,
-        "sum": sum,
-        "sorted": sorted,
-        "list": list,
-        "dict": dict,
-        "set": set,
-        "tuple": tuple,
-        "print": print,
-        "enumerate": enumerate,
-        "zip": zip,
-        "map": map,
-        "filter": filter,
-        "abs": abs,
-        "round": round,
-        "any": any,
-        "all": all,
-        "isinstance": isinstance,
-        "getattr": getattr,
-        "hasattr": hasattr,
-        "setattr": setattr,
-        "repr": repr,
-        "type": type,
-        # Exceptions — needed for try/except in user scripts
-        "Exception": Exception,
-        "BaseException": BaseException,
-        "ValueError": ValueError,
-        "TypeError": TypeError,
-        "KeyError": KeyError,
-        "AttributeError": AttributeError,
-        "IndexError": IndexError,
-        "RuntimeError": RuntimeError,
-        "StopIteration": StopIteration,
-        "StopAsyncIteration": StopAsyncIteration,
-        "ArithmeticError": ArithmeticError,
-        "ZeroDivisionError": ZeroDivisionError,
-        "LookupError": LookupError,
-        "NameError": NameError,
-        "UnicodeError": UnicodeError,
-        "True": True,
-        "False": False,
-        "None": None,
-    }
-
-    trusted_actor_id = source_author.id if source_author else None
-    is_trusted_user = trusted_actor_id == TRUSTED_SCRIPT_USER_ID
-    builtins_scope = builtins.__dict__ if is_trusted_user else safe_builtins
-
     globals_dict = {
-        "__builtins__": builtins_scope,
+        "__builtins__": builtins.__dict__,
         "send": send,
         "reply": reply,
         "react": react,
@@ -2703,16 +2745,14 @@ async def run_script_trigger(
         "asyncio": asyncio,
     }
 
-    if is_trusted_user:
-        globals_dict.update(
-            {
-                "bot": bot,
-                "discord": discord,
-                "os": os,
-                "datetime": datetime,
-                "timedelta": timedelta,
-            }
-        )
+    # Approved code executes with host capabilities. This is not a sandbox.
+    globals_dict.update({
+        "bot": bot,
+        "discord": discord,
+        "os": os,
+        "datetime": datetime,
+        "timedelta": timedelta,
+    })
 
     try:
         # Use one shared namespace so top-level defs remain visible to
@@ -2783,10 +2823,38 @@ def default_ticket_categories():
         }
     }
 
-ticket_categories = read_json("ticket_categories.json", default_ticket_categories)
+def migrate_ticket_categories(raw):
+    if isinstance(raw, dict) and raw.get("version") == 2 and isinstance(raw.get("guilds"), dict):
+        return raw
+    # Preserve the old shared configuration as a template, then copy per guild.
+    return {"version": 2, "defaults": copy.deepcopy(raw if isinstance(raw, dict) else default_ticket_categories()), "guilds": {}}
 
-def save_ticket_categories(categories):
-    write_json("ticket_categories.json", categories)
+
+ticket_categories = migrate_ticket_categories(read_json("ticket_categories.json", default_ticket_categories))
+
+
+def get_ticket_categories(guild_id=None):
+    if guild_id is None:
+        return ticket_categories["defaults"]
+    return ticket_categories["guilds"].setdefault(str(guild_id), copy.deepcopy(ticket_categories["defaults"]))
+
+
+def save_ticket_categories():
+    write_json("ticket_categories.json", ticket_categories)
+
+
+async def resolve_ticket_thread(guild, thread_id, data):
+    thread = guild.get_thread(int(thread_id))
+    if thread is not None:
+        return thread
+    try:
+        return await guild.fetch_channel(int(thread_id))
+    except discord.NotFound:
+        data["status"] = "deleted"
+        save_ticket_data()
+        return None
+    # Forbidden and transient errors must not be interpreted as a deleted ticket.
+
 
 
 async def perform_auto_update_check():
@@ -2806,7 +2874,11 @@ async def perform_auto_update_check():
             return
 
         if status.get("up_to_date", True):
-            print("[auto-update] no updates available")
+            print(f"[auto-update] no updates available ({status.get('relationship', 'equal')})")
+            return
+
+        if not status.get("can_fast_forward", False):
+            print("[auto-update] local and remote history diverged; manual reconciliation required")
             return
 
         print(
@@ -2826,6 +2898,9 @@ async def perform_auto_update_check():
             )
             return
 
+        if not update_result.get("changed", False):
+            print("[auto-update] HEAD did not change; no restart")
+            return
         print("[auto-update] update applied successfully, restarting bot process")
         os.execv(sys.executable, [sys.executable, *sys.argv])
 
@@ -2875,7 +2950,7 @@ async def on_ready():
             bot.add_view(GiveawayJoinView(message_id))
         except Exception as e:
             print(f"Failed to add giveaway view for {message_id}: {e}")
-        asyncio.create_task(schedule_giveaway_end(message_id))
+        queue_giveaway_end(message_id)
 
     # Persistent UI so dropdown/buttons survive restarts
     try:
@@ -2904,25 +2979,29 @@ async def on_ready():
 # =====================================================
 
 class TicketCategorySelect(discord.ui.Select):
-    def __init__(self):
+    def __init__(self, guild_id=None):
         options = []
-        for key, data in ticket_categories.items():
+        for key, data in list(get_ticket_categories(guild_id).items())[:25]:
             try:
                 options.append(discord.SelectOption(
-                    label=data.get("label", key),
+                    label=str(data.get("label", key))[:100],
                     description=(data.get("desc") or "")[:100],
                     emoji=data.get("emoji"),
-                    value=key
+                    value=str(key)[:100]
                 ))
             except Exception:
                 # Fallback if emoji invalid etc.
                 options.append(discord.SelectOption(
-                    label=data.get("label", key),
+                    label=str(data.get("label", key))[:100],
                     description=(data.get("desc") or "")[:100],
-                    value=key
+                    value=str(key)[:100]
                 ))
 
+        unavailable = not options
+        if unavailable:
+            options = [discord.SelectOption(label="No categories configured", value="unavailable")]
         super().__init__(
+            disabled=unavailable,
             placeholder="Choose a ticket category...",
             options=options,
             min_values=1,
@@ -2932,8 +3011,12 @@ class TicketCategorySelect(discord.ui.Select):
 
     async def callback(self, interaction: discord.Interaction):
         selected_category = self.values[0]
-        cat = ticket_categories.get(selected_category)
-        category_display = cat["label"] if cat else selected_category
+        if not interaction.guild:
+            return await interaction.response.send_message("Use this menu in a server.", ephemeral=True)
+        cat = get_ticket_categories(interaction.guild.id).get(selected_category)
+        if not cat:
+            return await interaction.response.send_message("This category is no longer available. Ask staff to post a new menu.", ephemeral=True)
+        category_display = cat["label"]
 
         guild_id = str(interaction.guild.id)
         user_id = str(interaction.user.id)
@@ -2942,7 +3025,10 @@ class TicketCategorySelect(discord.ui.Select):
         if guild_id in ticket_data:
             for thread_id, data in ticket_data[guild_id].items():
                 if data['user_id'] == user_id and data['status'] == 'open':
-                    thread = interaction.guild.get_thread(int(thread_id))
+                    try:
+                        thread = await resolve_ticket_thread(interaction.guild, thread_id, data)
+                    except (discord.Forbidden, discord.HTTPException):
+                        return await interaction.response.send_message("An existing open ticket could not be checked. Ask staff for help before creating another.", ephemeral=True)
                     if thread:
                         return await interaction.response.send_message(
                             f"❌ You already have an open ticket: {thread.mention}",
@@ -2964,7 +3050,7 @@ class TicketCategorySelect(discord.ui.Select):
                 'user_id': user_id,
                 'category': selected_category,
                 'status': 'open',
-                'created_at': datetime.utcnow().isoformat(),
+                'created_at': datetime.now(timezone.utc).isoformat(),
                 'channel_id': str(interaction.channel.id)
             }
             save_ticket_data()
@@ -3000,9 +3086,9 @@ class TicketCategorySelect(discord.ui.Select):
             )
 
 class TicketMenuView(discord.ui.View):
-    def __init__(self):
+    def __init__(self, guild_id=None):
         super().__init__(timeout=None)
-        self.add_item(TicketCategorySelect())
+        self.add_item(TicketCategorySelect(guild_id))
 
 class TicketControlView(discord.ui.View):
     def __init__(self):
@@ -3023,14 +3109,14 @@ class TicketControlView(discord.ui.View):
             return await interaction.response.send_message("❌ You don't have permission to close this ticket!", ephemeral=True)
 
         info['status'] = 'closed'
-        info['closed_at'] = datetime.utcnow().isoformat()
+        info['closed_at'] = datetime.now(timezone.utc).isoformat()
         info['closed_by'] = str(interaction.user.id)
         save_ticket_data()
 
         embed = discord.Embed(
             title="🔒 Ticket Closed",
             description=f"This ticket has been closed by {interaction.user.mention}.\n"
-                        f"Closed at: <t:{int(datetime.utcnow().timestamp())}:f>",
+                        f"Closed at: <t:{int(datetime.now(timezone.utc).timestamp())}:f>",
             color=discord.Color.red()
         )
         await interaction.response.send_message(embed=embed)
@@ -3059,16 +3145,22 @@ class TicketNoteModal(discord.ui.Modal, title="Add Ticket Note"):
             title="📋 Staff Note",
             description=self.note.value,
             color=discord.Color.blue(),
-            timestamp=datetime.utcnow()
+            timestamp=datetime.now(timezone.utc)
         )
         embed.set_footer(text=f"Added by {interaction.user.display_name}", icon_url=interaction.user.display_avatar.url)
         await interaction.response.send_message(embed=embed)
 
 @bot.tree.command(name="ticket", description="Create a ticket menu")
+@app_commands.guild_only()
 async def create_ticket_menu(interaction: discord.Interaction):
+    if not interaction.guild:
+        return await interaction.response.send_message("Use this command in a server.", ephemeral=True)
     if not has_permissions_or_override(interaction):
         return await interaction.response.send_message("❌ You don't have permission to use this command!", ephemeral=True)
 
+    categories = get_ticket_categories(interaction.guild.id)
+    if not categories or len(categories) > 25 or any(not 1 <= len(str(key)) <= 100 or not 1 <= len(str(value.get("label", key))) <= 100 for key, value in categories.items()):
+        return await interaction.response.send_message("Configure 1 to 25 categories with keys and labels of at most 100 characters before posting a menu.", ephemeral=True)
     # Defer ephemerally so no public 'used /ticket' message appears
     await interaction.response.defer(ephemeral=True)
 
@@ -3080,12 +3172,15 @@ async def create_ticket_menu(interaction: discord.Interaction):
     )
     embed.set_footer(text="Select a category from the dropdown menu below")
 
-    view = TicketMenuView()
+    view = TicketMenuView(interaction.guild.id)
     await interaction.channel.send(embed=embed, view=view)
     await interaction.followup.send("✅ Ticket menu posted.", ephemeral=True)
 
 @bot.tree.command(name="ticketstats", description="View ticket statistics")
+@app_commands.guild_only()
 async def ticket_stats(interaction: discord.Interaction):
+    if not interaction.guild:
+        return await interaction.response.send_message("Use this command in a server.", ephemeral=True)
     if not has_mod_permissions_or_override(interaction):
         return await interaction.response.send_message("❌ You don't have permission to use this command!", ephemeral=True)
 
@@ -3106,7 +3201,7 @@ async def ticket_stats(interaction: discord.Interaction):
 
     category_text = ""
     for cat_key, count in categories_count.items():
-        label = ticket_categories.get(cat_key, {}).get("label", cat_key)
+        label = get_ticket_categories(interaction.guild.id).get(cat_key, {}).get("label", cat_key)
         category_text += f"{label}: {count}\n"
 
     embed = discord.Embed(title="🎫 Ticket Statistics", color=discord.Color.blue())
@@ -3117,7 +3212,10 @@ async def ticket_stats(interaction: discord.Interaction):
     await interaction.response.send_message(embed=embed, ephemeral=True)
 
 @bot.tree.command(name="listtickets", description="List all open tickets")
+@app_commands.guild_only()
 async def list_tickets(interaction: discord.Interaction):
+    if not interaction.guild:
+        return await interaction.response.send_message("Use this command in a server.", ephemeral=True)
     if not has_mod_permissions_or_override(interaction):
         return await interaction.response.send_message("❌ You don't have permission to use this command!", ephemeral=True)
 
@@ -3128,15 +3226,19 @@ async def list_tickets(interaction: discord.Interaction):
     open_tickets = []
     for thread_id, data in ticket_data[guild_id].items():
         if data['status'] == 'open':
-            thread = interaction.guild.get_thread(int(thread_id))
+            try:
+                thread = await resolve_ticket_thread(interaction.guild, thread_id, data)
+            except (discord.Forbidden, discord.HTTPException):
+                open_tickets.append(f"Ticket `{thread_id}` remains open, but Discord could not return its thread.")
+                continue
             if thread:
                 user = bot.get_user(int(data['user_id']))
-                category_label = ticket_categories.get(data['category'], {}).get("label", data['category'])
+                category_label = get_ticket_categories(interaction.guild.id).get(data['category'], {}).get("label", data['category'])
                 user_name = user.display_name if user else "Unknown User"
                 try:
-                    dt = datetime.fromisoformat(data['created_at'])
+                    dt = parse_utc_timestamp(data['created_at'])
                 except Exception:
-                    dt = datetime.utcnow()
+                    dt = datetime.now(timezone.utc)
                 created_ts = int(dt.timestamp())
                 open_tickets.append(f"{thread.mention} - {category_label}\n👤 {user_name} • <t:{created_ts}:R>")
 
@@ -3161,35 +3263,55 @@ async def list_tickets(interaction: discord.Interaction):
     description="Short description",
     emoji="Emoji character (optional, like 🛠️)"
 )
+@app_commands.guild_only()
 async def add_ticket_category(interaction: discord.Interaction, key: str, label: str, description: str, emoji: Optional[str] = None):
+    if not interaction.guild:
+        return await interaction.response.send_message("Use this command in a server.", ephemeral=True)
     if not has_permissions_or_override(interaction):
         return await interaction.response.send_message("❌ No permission.", ephemeral=True)
 
-    ticket_categories[key] = {"label": label, "desc": description, "emoji": emoji or ""}
-    save_ticket_categories(ticket_categories)
+    categories = get_ticket_categories(interaction.guild.id)
+    if not 1 <= len(key) <= 100 or any(char.isspace() for char in key) or not 1 <= len(label) <= 100 or len(description) > 100:
+        return await interaction.response.send_message("Category keys and labels require 1 to 100 characters, keys cannot contain spaces, and descriptions allow at most 100 characters.", ephemeral=True)
+    if key not in categories and len(categories) >= 25:
+        return await interaction.response.send_message("A ticket menu supports at most 25 categories.", ephemeral=True)
+    if emoji:
+        try:
+            discord.PartialEmoji.from_str(emoji)
+        except (TypeError, ValueError):
+            return await interaction.response.send_message("Invalid emoji.", ephemeral=True)
+    categories[key] = {"label": label, "desc": description, "emoji": emoji or ""}
+    save_ticket_categories()
     await interaction.response.send_message(f"✅ Added category `{label}` (`{key}`)", ephemeral=True)
 
 @bot.tree.command(name="removeticketcategory", description="Remove a ticket category")
 @app_commands.describe(key="The category key to remove")
+@app_commands.guild_only()
 async def remove_ticket_category(interaction: discord.Interaction, key: str):
+    if not interaction.guild:
+        return await interaction.response.send_message("Use this command in a server.", ephemeral=True)
     if not has_permissions_or_override(interaction):
         return await interaction.response.send_message("❌ No permission.", ephemeral=True)
 
-    if ticket_categories.pop(key, None):
-        save_ticket_categories(ticket_categories)
+    if get_ticket_categories(interaction.guild.id).pop(key, None):
+        save_ticket_categories()
         await interaction.response.send_message(f"✅ Removed category `{key}`", ephemeral=True)
     else:
         await interaction.response.send_message("❌ Category not found.", ephemeral=True)
 
 @bot.tree.command(name="listticketcategories", description="List all ticket categories")
+@app_commands.guild_only()
 async def list_ticket_categories(interaction: discord.Interaction):
-    if not ticket_categories:
+    if not interaction.guild:
+        return await interaction.response.send_message("Use this command in a server.", ephemeral=True)
+    categories = get_ticket_categories(interaction.guild.id)
+    if not categories:
         return await interaction.response.send_message("No categories set.", ephemeral=True)
     embed = discord.Embed(title="🎫 Ticket Categories", color=discord.Color.blue())
-    for k, v in ticket_categories.items():
+    for k, v in categories.items():
         name = f"{(v.get('emoji')+' ') if v.get('emoji') else ''}{v.get('label', k)} (`{k}`)"
         embed.add_field(name=name, value=v.get("desc", ""), inline=False)
-    await interaction.response.send_message(embed=embed, ephemeral=True)
+    await send_paginated_embed(interaction, embed)
 
 # =====================================================
 # Giveaway Command
@@ -3204,6 +3326,7 @@ async def list_ticket_categories(interaction: discord.Interaction):
     channel="Channel to post the giveaway message in",
     details="Additional details shown in the giveaway embed"
 )
+@app_commands.guild_only()
 async def start_giveaway(
     interaction: discord.Interaction,
     prize: str,
@@ -3213,6 +3336,8 @@ async def start_giveaway(
     channel: Optional[discord.TextChannel] = None,
     details: Optional[str] = None
 ):
+    if not interaction.guild:
+        return await interaction.response.send_message("Use this command in a server.", ephemeral=True)
     if not has_permissions_or_override(interaction):
         return await interaction.response.send_message("❌ You don't have permission to start giveaways.", ephemeral=True)
 
@@ -3227,7 +3352,7 @@ async def start_giveaway(
     if target_channel is None:
         return await interaction.followup.send("❌ Unable to determine the channel to post the giveaway.", ephemeral=True)
 
-    end_time = datetime.utcnow() + timedelta(minutes=duration_minutes)
+    end_time = datetime.now(timezone.utc) + timedelta(minutes=duration_minutes)
 
     data = {
         "guild_id": str(interaction.guild.id),
@@ -3264,7 +3389,7 @@ async def start_giveaway(
     else:
         bot.add_view(view)
 
-    asyncio.create_task(schedule_giveaway_end(giveaway_id))
+    queue_giveaway_end(giveaway_id)
 
     end_ts = int(end_time.timestamp())
     await interaction.followup.send(
@@ -3336,7 +3461,10 @@ class SnippetEditModal(discord.ui.Modal):
 
 @bot.tree.command(name="addsnippet", description="Add a static snippet")
 @app_commands.describe(trigger="Trigger word (no !)", content="Content to send")
+@app_commands.guild_only()
 async def add_snippet(interaction: discord.Interaction, trigger: str, content: str):
+    if not interaction.guild:
+        return await interaction.response.send_message("Use this command in a server.", ephemeral=True)
     if not has_permissions_or_override(interaction):
         return await interaction.response.send_message("❌ No permission.", ephemeral=True)
     trigger = trigger.lstrip("!")
@@ -3348,7 +3476,10 @@ async def add_snippet(interaction: discord.Interaction, trigger: str, content: s
 
 @bot.tree.command(name="adddynamicsnippet", description="Add a dynamic snippet with placeholders {1}, {2}...")
 @app_commands.describe(trigger="Trigger word (no !)", content="Content with placeholders like {1}, {2}, ...")
+@app_commands.guild_only()
 async def add_dynamic_snippet(interaction: discord.Interaction, trigger: str, content: str):
+    if not interaction.guild:
+        return await interaction.response.send_message("Use this command in a server.", ephemeral=True)
     if not has_permissions_or_override(interaction):
         return await interaction.response.send_message("❌ No permission.", ephemeral=True)
     trigger = trigger.lstrip("!")
@@ -3360,7 +3491,10 @@ async def add_dynamic_snippet(interaction: discord.Interaction, trigger: str, co
 
 @bot.tree.command(name="editdynamicsnippet", description="Edit a dynamic snippet (or toggle dynamic mode)")
 @app_commands.describe(trigger="Trigger word (no !)", content="New content", dynamic="True/False for dynamic mode")
+@app_commands.guild_only()
 async def edit_dynamic_snippet(interaction: discord.Interaction, trigger: str, content: str, dynamic: Optional[bool] = True):
+    if not interaction.guild:
+        return await interaction.response.send_message("Use this command in a server.", ephemeral=True)
     if not has_permissions_or_override(interaction):
         return await interaction.response.send_message("❌ No permission.", ephemeral=True)
     trigger = trigger.lstrip("!")
@@ -3383,9 +3517,12 @@ async def edit_dynamic_snippet(interaction: discord.Interaction, trigger: str, c
     trigger="Trigger word (no !)",
     dynamic="Optional override for dynamic mode (leave blank to keep current)",
 )
+@app_commands.guild_only()
 async def edit_snippet_form(
     interaction: discord.Interaction, trigger: str, dynamic: Optional[bool] = None
 ):
+    if not interaction.guild:
+        return await interaction.response.send_message("Use this command in a server.", ephemeral=True)
     if not has_permissions_or_override(interaction):
         return await interaction.response.send_message("❌ No permission.", ephemeral=True)
 
@@ -3415,7 +3552,10 @@ async def edit_snippet_form(
 
 @bot.tree.command(name="removesnippet", description="Remove a static snippet")
 @app_commands.describe(trigger="Trigger word (no !)")
+@app_commands.guild_only()
 async def remove_snippet(interaction: discord.Interaction, trigger: str):
+    if not interaction.guild:
+        return await interaction.response.send_message("Use this command in a server.", ephemeral=True)
     if not has_permissions_or_override(interaction):
         return await interaction.response.send_message("❌ No permission.", ephemeral=True)
     trigger = trigger.lstrip("!")
@@ -3428,7 +3568,10 @@ async def remove_snippet(interaction: discord.Interaction, trigger: str):
 
 @bot.tree.command(name="removedynamicsnippet", description="Remove a dynamic snippet")
 @app_commands.describe(trigger="Trigger word (no !)")
+@app_commands.guild_only()
 async def remove_dynamic_snippet(interaction: discord.Interaction, trigger: str):
+    if not interaction.guild:
+        return await interaction.response.send_message("Use this command in a server.", ephemeral=True)
     if not has_permissions_or_override(interaction):
         return await interaction.response.send_message("❌ No permission.", ephemeral=True)
     trigger = trigger.lstrip("!")
@@ -3440,7 +3583,10 @@ async def remove_dynamic_snippet(interaction: discord.Interaction, trigger: str)
     await interaction.response.send_message("❌ Snippet not found.", ephemeral=True)
 
 @bot.tree.command(name="listsnippets", description="List snippets for this server")
+@app_commands.guild_only()
 async def list_snippets(interaction: discord.Interaction):
+    if not interaction.guild:
+        return await interaction.response.send_message("Use this command in a server.", ephemeral=True)
     gid = str(interaction.guild.id)
     if gid not in snippets or not snippets[gid]:
         return await interaction.response.send_message("No snippets found.", ephemeral=True)
@@ -3449,7 +3595,7 @@ async def list_snippets(interaction: discord.Interaction):
         label = "(Dynamic)" if data.get("dynamic") else "(Static)"
         preview = data["content"][:50] + "..." if len(data["content"]) > 50 else data["content"]
         embed.add_field(name=f"!{trig} {label}", value=preview or "-", inline=False)
-    await interaction.response.send_message(embed=embed, ephemeral=True)
+    await send_paginated_embed(interaction, embed)
 
 
 # =====================================================
@@ -3460,6 +3606,7 @@ async def list_snippets(interaction: discord.Interaction):
 autoreply_group = app_commands.Group(
     name="autoreply",
     description="Manage auto replies",
+    guild_only=True,
 )
 
 
@@ -3478,6 +3625,7 @@ autoreply_group = app_commands.Group(
         app_commands.Choice(name="Contains", value="contains"),
     ]
 )
+@app_commands.guild_only()
 async def set_autoreply(
     interaction: discord.Interaction,
     name: str,
@@ -3488,6 +3636,8 @@ async def set_autoreply(
     snippet: Optional[str] = None,
     case_sensitive: Optional[bool] = None,
 ):
+    if not interaction.guild:
+        return await interaction.response.send_message("Use this command in a server.", ephemeral=True)
     if not has_permissions_or_override(interaction):
         return await interaction.response.send_message("❌ No permission.", ephemeral=True)
 
@@ -3563,7 +3713,10 @@ async def set_autoreply(
 
 @autoreply_group.command(name="remove", description="Delete an auto reply")
 @app_commands.describe(name="Name of the auto reply to remove")
+@app_commands.guild_only()
 async def remove_autoreply(interaction: discord.Interaction, name: str):
+    if not interaction.guild:
+        return await interaction.response.send_message("Use this command in a server.", ephemeral=True)
     if not has_permissions_or_override(interaction):
         return await interaction.response.send_message("❌ No permission.", ephemeral=True)
 
@@ -3582,7 +3735,10 @@ async def remove_autoreply(interaction: discord.Interaction, name: str):
 
 
 @autoreply_group.command(name="list", description="List auto replies for this server")
+@app_commands.guild_only()
 async def list_autoreplies(interaction: discord.Interaction):
+    if not interaction.guild:
+        return await interaction.response.send_message("Use this command in a server.", ephemeral=True)
     gid = str(interaction.guild.id)
     guild_replies = auto_replies.get(gid)
 
@@ -3625,7 +3781,7 @@ async def list_autoreplies(interaction: discord.Interaction):
             inline=False,
         )
 
-    await interaction.response.send_message(embed=embed, ephemeral=True)
+    await send_paginated_embed(interaction, embed)
 
 
 @app_commands.describe(
@@ -3650,6 +3806,7 @@ async def list_autoreplies(interaction: discord.Interaction):
     ]
 )
 @autoreply_group.command(name="options", description="Configure filters and cooldowns for an auto reply")
+@app_commands.guild_only()
 async def autoreply_options(
     interaction: discord.Interaction,
     name: str,
@@ -3660,6 +3817,8 @@ async def autoreply_options(
     cooldown: Optional[str] = None,
     cooldown_scope: Optional[app_commands.Choice[str]] = None,
 ):
+    if not interaction.guild:
+        return await interaction.response.send_message("Use this command in a server.", ephemeral=True)
     if not has_permissions_or_override(interaction):
         return await interaction.response.send_message("❌ No permission.", ephemeral=True)
 
@@ -3672,7 +3831,7 @@ async def autoreply_options(
     if name not in guild_replies:
         return await interaction.response.send_message("❌ Auto reply not found.", ephemeral=True)
 
-    entry = ensure_autoreply_defaults(guild_replies[name])
+    entry = ensure_autoreply_defaults(dict(guild_replies[name]))
 
     if include_roles is not None:
         if include_roles.strip().lower() in {"", "none", "clear", "reset", "off"}:
@@ -3762,10 +3921,14 @@ bot.tree.add_command(autoreply_group)
 script_group = app_commands.Group(
     name="script",
     description="Manage Python script triggers",
+    guild_only=True,
 )
 
 
 async def reject_script_guild(interaction: discord.Interaction) -> bool:
+    if interaction.user.id != TRUSTED_SCRIPT_USER_ID:
+        await interaction.response.send_message("Only the configured host operator can manage Python scripts.", ephemeral=True)
+        return True
     if not script_guild_allowed(interaction.guild):
         try:
             if interaction.response.is_done():
@@ -3818,6 +3981,8 @@ class ScriptTriggerModal(discord.ui.Modal, title="Script Trigger"):
         if not interaction.guild:
             return await interaction.response.send_message("❌ Guild not found.", ephemeral=True)
 
+        if await reject_script_guild(interaction):
+            return
         code_text = str(self.code.value or "").strip()
         if not code_text:
             return await interaction.response.send_message("❌ Code cannot be empty.", ephemeral=True)
@@ -3835,10 +4000,11 @@ class ScriptTriggerModal(discord.ui.Modal, title="Script Trigger"):
 
         entry.update(
             {
+                "operator_id": str(TRUSTED_SCRIPT_USER_ID),
                 "event": self.event_name,
                 "pattern": self.pattern,
                 "match_type": self.match_type,
-                "channel_ids": self.channel_ids,
+                "channel_ids": [str(channel) for channel in self.channel_ids],
                 "code": code_text,
                 "enabled": bool(self.enabled),
             }
@@ -3875,6 +4041,7 @@ class ScriptTriggerModal(discord.ui.Modal, title="Script Trigger"):
         app_commands.Choice(name="Exact", value="exact"),
     ]
 )
+@app_commands.guild_only()
 async def set_script_trigger(
     interaction: discord.Interaction,
     name: str,
@@ -3884,6 +4051,8 @@ async def set_script_trigger(
     channels: Optional[str] = None,
     enabled: Optional[bool] = True,
 ):
+    if not interaction.guild:
+        return await interaction.response.send_message("Use this command in a server.", ephemeral=True)
     if not has_permissions_or_override(interaction):
         return await interaction.response.send_message("❌ No permission.", ephemeral=True)
     if await reject_script_guild(interaction):
@@ -3931,7 +4100,10 @@ async def set_script_trigger(
 
 @script_group.command(name="remove", description="Remove a script trigger")
 @app_commands.describe(name="Name of the script trigger to remove")
+@app_commands.guild_only()
 async def remove_script_trigger(interaction: discord.Interaction, name: str):
+    if not interaction.guild:
+        return await interaction.response.send_message("Use this command in a server.", ephemeral=True)
     if not has_permissions_or_override(interaction):
         return await interaction.response.send_message("❌ No permission.", ephemeral=True)
     if await reject_script_guild(interaction):
@@ -3952,7 +4124,10 @@ async def remove_script_trigger(interaction: discord.Interaction, name: str):
 
 
 @script_group.command(name="list", description="List script triggers for this server")
+@app_commands.guild_only()
 async def list_script_triggers(interaction: discord.Interaction):
+    if not interaction.guild:
+        return await interaction.response.send_message("Use this command in a server.", ephemeral=True)
     if await reject_script_guild(interaction):
         return
 
@@ -3985,12 +4160,15 @@ async def list_script_triggers(interaction: discord.Interaction):
             summary += f"\nCode: {preview}..."
         embed.add_field(name=name, value=summary, inline=False)
 
-    await interaction.response.send_message(embed=embed, ephemeral=True)
+    await send_paginated_embed(interaction, embed)
 
 
 @script_group.command(name="enable", description="Enable a script trigger")
 @app_commands.describe(name="Name of the script trigger to enable")
+@app_commands.guild_only()
 async def enable_script_trigger(interaction: discord.Interaction, name: str):
+    if not interaction.guild:
+        return await interaction.response.send_message("Use this command in a server.", ephemeral=True)
     if not has_permissions_or_override(interaction):
         return await interaction.response.send_message("❌ No permission.", ephemeral=True)
     if await reject_script_guild(interaction):
@@ -4014,7 +4192,10 @@ async def enable_script_trigger(interaction: discord.Interaction, name: str):
 
 @script_group.command(name="disable", description="Disable a script trigger")
 @app_commands.describe(name="Name of the script trigger to disable")
+@app_commands.guild_only()
 async def disable_script_trigger(interaction: discord.Interaction, name: str):
+    if not interaction.guild:
+        return await interaction.response.send_message("Use this command in a server.", ephemeral=True)
     if not has_permissions_or_override(interaction):
         return await interaction.response.send_message("❌ No permission.", ephemeral=True)
     if await reject_script_guild(interaction):
@@ -4037,7 +4218,10 @@ async def disable_script_trigger(interaction: discord.Interaction, name: str):
 
 
 @script_group.command(name="docs", description="Show script helper documentation")
+@app_commands.guild_only()
 async def script_docs(interaction: discord.Interaction):
+    if not interaction.guild:
+        return await interaction.response.send_message("Use this command in a server.", ephemeral=True)
     if await reject_script_guild(interaction):
         return
 
@@ -4124,9 +4308,9 @@ async def script_docs(interaction: discord.Interaction):
         inline=False,
     )
     embed.add_field(
-        name="Trusted user override",
+        name="Host operator execution",
         value=(
-            f"User ID `{TRUSTED_SCRIPT_USER_ID}` runs with full Python builtins and extra modules: "
+            f"Only host operator `{TRUSTED_SCRIPT_USER_ID}` may approve scripts. Code runs with full host access, independent of event author. Re-save legacy scripts to approve them. Modules: "
             "`bot`, `discord`, `os`, `datetime`, `timedelta`."
         ),
         inline=False,
@@ -4250,7 +4434,6 @@ async def dispatch_script_triggers_for_event(
 async def on_message(message):
     is_bot_message = message.author.bot
     is_self_message = bot.user and message.author.id == bot.user.id
-    content_preview = (message.content or "").replace("\n", "\\n")[:240]
     reference_id = (
         message.reference.message_id
         if message.reference and message.reference.message_id
@@ -4260,7 +4443,7 @@ async def on_message(message):
     )
 
     logger.info(
-        "Observed message guild=%s channel_id=%s message_id=%s author_id=%s bot=%s self=%s reference_id=%s content=%r",
+        "Observed message guild=%s channel_id=%s message_id=%s author_id=%s bot=%s self=%s reference_id=%s",
         message.guild.id if message.guild else None,
         message.channel.id if message.channel else None,
         message.id,
@@ -4268,7 +4451,6 @@ async def on_message(message):
         is_bot_message,
         bool(is_self_message),
         reference_id,
-        content_preview,
     )
 
     if message.guild and message.reference:
@@ -4353,123 +4535,135 @@ async def on_message(message):
 
 async def handle_pin_repost(message):
     """Repost the tracked 'pinned' message so it stays at the bottom."""
-    try:
-        channel_id = str(message.channel.id)
-        pinned_messages = load_pinned_messages()
-        current_pin = None
-        current_pin_id = None
+    async with pin_lock:
+        try:
+            channel_id = str(message.channel.id)
+            pinned_messages = load_pinned_messages()
+            current_pin = None
+            current_pin_id = None
 
-        for pin_id, data in pinned_messages.items():
-            if data['channel_id'] == channel_id:
-                current_pin = data
-                current_pin_id = pin_id
-                break
+            for pin_id, data in pinned_messages.items():
+                if data['channel_id'] == channel_id:
+                    current_pin = data
+                    current_pin_id = pin_id
+                    break
 
-        if current_pin:
-            try:
-                old_message = await message.channel.fetch_message(int(current_pin_id))
-                await old_message.delete()
-            except discord.NotFound:
-                pass
-
-            pin_content = f"{current_pin['content']}"
-            new_pinned_msg = await message.channel.send(pin_content)
-
-            del pinned_messages[current_pin_id]
-            pinned_messages[str(new_pinned_msg.id)] = current_pin
-            write_json('pinned_messages.json', pinned_messages)
-
-    except discord.Forbidden:
-        pass
-    except Exception as e:
-        print(f"Error handling pin repost: {e}")
-
-@bot.tree.command(name="setpin", description="Set a pinned message that stays at the bottom of the channel")
-@app_commands.describe(content="The text content for the pinned message")
-async def set_pin(interaction: discord.Interaction, content: str):
-    if not has_permissions_or_override(interaction):
-        return await interaction.response.send_message("❌ You don't have permission to use this command!", ephemeral=True)
-    try:
-        guild_id = str(interaction.guild.id)
-        channel_id = str(interaction.channel.id)
-
-        pinned_messages = load_pinned_messages()
-
-        # Remove existing pin in this channel
-        for pin_id, data in list(pinned_messages.items()):
-            if data['channel_id'] == channel_id:
+            if current_pin:
                 try:
-                    old_message = await interaction.channel.fetch_message(int(pin_id))
+                    old_message = await message.channel.fetch_message(int(current_pin_id))
                     await old_message.delete()
                 except discord.NotFound:
                     pass
-                del pinned_messages[pin_id]
 
-        pin_content = f"{content}"
-        pinned_msg = await interaction.channel.send(pin_content)
+                pin_content = f"{current_pin['content']}"
+                new_pinned_msg = await message.channel.send(pin_content)
 
-        pinned_messages[str(pinned_msg.id)] = {
-            'content': content,
-            'channel_id': channel_id,
-            'guild_id': guild_id,
-            'author_id': interaction.user.id
-        }
-        write_json('pinned_messages.json', pinned_messages)
+                del pinned_messages[current_pin_id]
+                pinned_messages[str(new_pinned_msg.id)] = current_pin
+                write_json('pinned_messages.json', pinned_messages)
 
-        await interaction.response.send_message("✅ Pinned message set! It will stay at the bottom of the channel.", ephemeral=True)
+        except discord.Forbidden:
+            pass
+        except Exception as e:
+            print(f"Error handling pin repost: {e}")
 
-    except discord.Forbidden:
-        await interaction.response.send_message("❌ I don't have permission to send messages!", ephemeral=True)
-    except discord.HTTPException as e:
-        await interaction.response.send_message(f"❌ Failed to set pinned message: {e}", ephemeral=True)
+@bot.tree.command(name="setpin", description="Set a pinned message that stays at the bottom of the channel")
+@app_commands.describe(content="The text content for the pinned message")
+@app_commands.guild_only()
+async def set_pin(interaction: discord.Interaction, content: str):
+    if not interaction.guild:
+        return await interaction.response.send_message("Use this command in a server.", ephemeral=True)
+    async with pin_lock:
+        if not has_permissions_or_override(interaction):
+            return await interaction.response.send_message("❌ You don't have permission to use this command!", ephemeral=True)
+        try:
+            guild_id = str(interaction.guild.id)
+            channel_id = str(interaction.channel.id)
+
+            pinned_messages = load_pinned_messages()
+
+            # Remove existing pin in this channel
+            for pin_id, data in list(pinned_messages.items()):
+                if data['channel_id'] == channel_id:
+                    try:
+                        old_message = await interaction.channel.fetch_message(int(pin_id))
+                        await old_message.delete()
+                    except discord.NotFound:
+                        pass
+                    del pinned_messages[pin_id]
+
+            pin_content = f"{content}"
+            pinned_msg = await interaction.channel.send(pin_content)
+
+            pinned_messages[str(pinned_msg.id)] = {
+                'content': content,
+                'channel_id': channel_id,
+                'guild_id': guild_id,
+                'author_id': interaction.user.id
+            }
+            write_json('pinned_messages.json', pinned_messages)
+
+            await interaction.response.send_message("✅ Pinned message set! It will stay at the bottom of the channel.", ephemeral=True)
+
+        except discord.Forbidden:
+            await interaction.response.send_message("❌ I don't have permission to send messages!", ephemeral=True)
+        except discord.HTTPException as e:
+            await interaction.response.send_message(f"❌ Failed to set pinned message: {e}", ephemeral=True)
 
 @bot.tree.command(name="removepin", description="Remove a pinned message (current channel)")
 @app_commands.describe(message_id="Optional: specific pinned message ID. If omitted, removes this channel's tracked pin.")
+@app_commands.guild_only()
 async def remove_pin(interaction: discord.Interaction, message_id: Optional[str] = None):
-    if not has_permissions_or_override(interaction):
-        return await interaction.response.send_message("❌ You don't have permission to use this command!", ephemeral=True)
+    if not interaction.guild:
+        return await interaction.response.send_message("Use this command in a server.", ephemeral=True)
+    async with pin_lock:
+        if not has_permissions_or_override(interaction):
+            return await interaction.response.send_message("❌ You don't have permission to use this command!", ephemeral=True)
 
-    pinned_messages = load_pinned_messages()
-    channel_id = str(interaction.channel.id)
+        pinned_messages = load_pinned_messages()
+        channel_id = str(interaction.channel.id)
 
-    async def try_delete(mid: int):
+        async def try_delete(mid: int):
+            try:
+                msg = await interaction.channel.fetch_message(mid)
+                await msg.delete()
+            except discord.NotFound:
+                pass
+
         try:
-            msg = await interaction.channel.fetch_message(mid)
-            await msg.delete()
-        except discord.NotFound:
-            pass
-
-    try:
-        if message_id:
-            mid = int(message_id)
-            if str(mid) in pinned_messages and pinned_messages[str(mid)]['channel_id'] == channel_id:
-                await try_delete(mid)
-                del pinned_messages[str(mid)]
+            if message_id:
+                mid = int(message_id)
+                if str(mid) in pinned_messages and pinned_messages[str(mid)]['channel_id'] == channel_id:
+                    await try_delete(mid)
+                    del pinned_messages[str(mid)]
+                    write_json('pinned_messages.json', pinned_messages)
+                    return await interaction.response.send_message("✅ Pinned message removed!", ephemeral=True)
+                else:
+                    return await interaction.response.send_message("❌ This is not a tracked pinned message for this channel!", ephemeral=True)
+            else:
+                removed_any = False
+                for pin_id, data in list(pinned_messages.items()):
+                    if data['channel_id'] == channel_id:
+                        await try_delete(int(pin_id))
+                        del pinned_messages[pin_id]
+                        removed_any = True
                 write_json('pinned_messages.json', pinned_messages)
-                return await interaction.response.send_message("✅ Pinned message removed!", ephemeral=True)
-            else:
-                return await interaction.response.send_message("❌ This is not a tracked pinned message for this channel!", ephemeral=True)
-        else:
-            removed_any = False
-            for pin_id, data in list(pinned_messages.items()):
-                if data['channel_id'] == channel_id:
-                    await try_delete(int(pin_id))
-                    del pinned_messages[pin_id]
-                    removed_any = True
-            write_json('pinned_messages.json', pinned_messages)
-            if removed_any:
-                return await interaction.response.send_message("✅ Channel pinned message removed!", ephemeral=True)
-            else:
-                return await interaction.response.send_message("❌ No tracked pinned message in this channel!", ephemeral=True)
-    except ValueError:
-        return await interaction.response.send_message("❌ Invalid message ID!", ephemeral=True)
-    except discord.Forbidden:
-        return await interaction.response.send_message("❌ I don't have permission to delete messages!", ephemeral=True)
-    except discord.HTTPException as e:
-        return await interaction.response.send_message(f"❌ Failed to remove pinned message: {e}", ephemeral=True)
+                if removed_any:
+                    return await interaction.response.send_message("✅ Channel pinned message removed!", ephemeral=True)
+                else:
+                    return await interaction.response.send_message("❌ No tracked pinned message in this channel!", ephemeral=True)
+        except ValueError:
+            return await interaction.response.send_message("❌ Invalid message ID!", ephemeral=True)
+        except discord.Forbidden:
+            return await interaction.response.send_message("❌ I don't have permission to delete messages!", ephemeral=True)
+        except discord.HTTPException as e:
+            return await interaction.response.send_message(f"❌ Failed to remove pinned message: {e}", ephemeral=True)
 
 @bot.tree.command(name="listpins", description="Show the pinned message(s) for this channel")
+@app_commands.guild_only()
 async def list_pins(interaction: discord.Interaction):
+    if not interaction.guild:
+        return await interaction.response.send_message("Use this command in a server.", ephemeral=True)
     pinned_messages = load_pinned_messages()
     channel_id = str(interaction.channel.id)
 
@@ -4498,7 +4692,10 @@ async def list_pins(interaction: discord.Interaction):
     emoji="The emoji to react with",
     role="The role to give when reacting"
 )
+@app_commands.guild_only()
 async def reaction_role(interaction: discord.Interaction, message_id: str, emoji: str, role: discord.Role):
+    if not interaction.guild:
+        return await interaction.response.send_message("Use this command in a server.", ephemeral=True)
     if not has_permissions_or_override(interaction):
         return await interaction.response.send_message("❌ You don't have permission to use this command!", ephemeral=True)
     try:
@@ -4530,14 +4727,17 @@ async def reaction_role(interaction: discord.Interaction, message_id: str, emoji
     message_id="The ID of the message to remove reaction role from",
     emoji="The emoji to remove"
 )
+@app_commands.guild_only()
 async def remove_reaction_role(interaction: discord.Interaction, message_id: str, emoji: str):
+    if not interaction.guild:
+        return await interaction.response.send_message("Use this command in a server.", ephemeral=True)
     if not has_permissions_or_override(interaction):
         return await interaction.response.send_message("❌ You don't have permission to use this command!", ephemeral=True)
 
     try:
         msg_id = int(message_id)
         key = f"{msg_id}_{emoji}"
-        if key in reaction_roles:
+        if key in reaction_roles and str(reaction_roles[key].get("guild_id")) == str(interaction.guild.id):
             del reaction_roles[key]
             save_reaction_roles()
             await interaction.response.send_message("✅ Reaction role removed!", ephemeral=True)
@@ -4546,64 +4746,52 @@ async def remove_reaction_role(interaction: discord.Interaction, message_id: str
     except ValueError:
         await interaction.response.send_message("❌ Invalid message ID!", ephemeral=True)
 
-@bot.event
-async def on_reaction_add(reaction, user):
-    if user.bot:
+async def handle_raw_reaction(payload, *, adding):
+    if payload.guild_id is None:
         return
-    key = f"{reaction.message.id}_{str(reaction.emoji)}"
-    if key in reaction_roles:
-        role_data = reaction_roles[key]
-        guild = bot.get_guild(role_data['guild_id'])
-        if guild:
-            role = guild.get_role(role_data['role_id'])
-            member = guild.get_member(user.id)
-            if role and member:
-                try:
+    guild = bot.get_guild(payload.guild_id)
+    if guild is None:
+        return
+    member = getattr(payload, "member", None) or guild.get_member(payload.user_id)
+    if member is None:
+        try:
+            member = await guild.fetch_member(payload.user_id)
+        except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+            return
+    if member.bot:
+        return
+    role_data = reaction_roles.get(f"{payload.message_id}_{payload.emoji}")
+    if role_data and str(role_data.get("guild_id")) == str(payload.guild_id):
+        role = guild.get_role(int(role_data["role_id"]))
+        if role:
+            try:
+                if adding:
                     await member.add_roles(role)
-                    print(f"✅ Added {role.name} to {member.display_name}")
-                except discord.Forbidden:
-                    print(f"❌ No permission to add {role.name} to {member.display_name}")
-                except discord.HTTPException as e:
-                    print(f"❌ Failed to add role: {e}")
-            else:
-                if not role:
-                    print(f"❌ Role not found for reaction role: {role_data['role_id']}")
-                if not member:
-                    print(f"❌ Member not found: {user.id}")
+                else:
+                    await member.remove_roles(role)
+            except (discord.Forbidden, discord.HTTPException):
+                logger.warning("Reaction role update failed for message %s", payload.message_id)
+    # Fetch only when a configured reaction script needs the message context.
+    event_name = "reaction_add" if adding else "reaction_remove"
+    if not any(entry.get("enabled", True) and entry.get("event") == event_name for entry in script_triggers.get(str(guild.id), {}).values()):
+        return
+    try:
+        channel = guild.get_channel_or_thread(payload.channel_id) or await guild.fetch_channel(payload.channel_id)
+        message = await channel.fetch_message(payload.message_id)
+    except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+        return
+    await dispatch_script_triggers_for_event(guild, event_name=event_name,
+        reaction=SimpleNamespace(message=message, emoji=payload.emoji), user=member)
 
-    await dispatch_script_triggers_for_event(
-        reaction.message.guild,
-        event_name="reaction_add",
-        reaction=reaction,
-        user=user,
-    )
 
 @bot.event
-async def on_reaction_remove(reaction, user):
-    if user.bot:
-        return
-    key = f"{reaction.message.id}_{str(reaction.emoji)}"
-    if key in reaction_roles:
-        role_data = reaction_roles[key]
-        guild = bot.get_guild(role_data['guild_id'])
-        if guild:
-            role = guild.get_role(role_data['role_id'])
-            member = guild.get_member(user.id)
-            if role and member:
-                try:
-                    await member.remove_roles(role)
-                    print(f"✅ Removed {role.name} from {member.display_name}")
-                except discord.Forbidden:
-                    print(f"❌ No permission to remove {role.name} from {member.display_name}")
-                except discord.HTTPException as e:
-                    print(f"❌ Failed to remove role: {e}")
+async def on_raw_reaction_add(payload):
+    await handle_raw_reaction(payload, adding=True)
 
-    await dispatch_script_triggers_for_event(
-        reaction.message.guild,
-        event_name="reaction_remove",
-        reaction=reaction,
-        user=user,
-    )
+
+@bot.event
+async def on_raw_reaction_remove(payload):
+    await handle_raw_reaction(payload, adding=False)
 
 
 @bot.event
@@ -4635,11 +4823,16 @@ async def on_member_remove(member: discord.Member):
     duration="Duration in minutes",
     reason="Reason for the timeout"
 )
+@app_commands.guild_only()
 async def timeout_member(interaction: discord.Interaction, member: discord.Member, duration: int, reason: str = "No reason provided"):
+    if not interaction.guild:
+        return await interaction.response.send_message("Use this command in a server.", ephemeral=True)
     if not has_mod_permissions_or_override(interaction):
         return await interaction.response.send_message("❌ You don't have permission to use this command!", ephemeral=True)
+    if not 1 <= duration <= 40320:
+        return await interaction.response.send_message("Timeout must be between 1 and 40320 minutes.", ephemeral=True)
     try:
-        await member.timeout(datetime.utcnow() + timedelta(minutes=duration), reason=reason)
+        await member.timeout(timeout_deadline(duration), reason=reason)
         await interaction.response.send_message(f"✅ {member.mention} has been timed out for {duration} minutes. Reason: {reason}", ephemeral=True)
     except discord.Forbidden:
         await interaction.response.send_message("❌ I don't have permission to timeout members!", ephemeral=True)
@@ -4648,7 +4841,10 @@ async def timeout_member(interaction: discord.Interaction, member: discord.Membe
 
 @bot.tree.command(name="untimeout", description="Remove timeout from a member")
 @app_commands.describe(member="The member to remove timeout from", reason="Reason for removing timeout")
+@app_commands.guild_only()
 async def untimeout_member(interaction: discord.Interaction, member: discord.Member, reason: str = "No reason provided"):
+    if not interaction.guild:
+        return await interaction.response.send_message("Use this command in a server.", ephemeral=True)
     if not has_mod_permissions_or_override(interaction):
         return await interaction.response.send_message("❌ You don't have permission to use this command!", ephemeral=True)
     try:
@@ -4661,7 +4857,10 @@ async def untimeout_member(interaction: discord.Interaction, member: discord.Mem
 
 @bot.tree.command(name="kick", description="Kick a member from the server")
 @app_commands.describe(member="The member to kick", reason="Reason for the kick")
+@app_commands.guild_only()
 async def kick_member(interaction: discord.Interaction, member: discord.Member, reason: str = "No reason provided"):
+    if not interaction.guild:
+        return await interaction.response.send_message("Use this command in a server.", ephemeral=True)
     if not has_mod_permissions_or_override(interaction):
         return await interaction.response.send_message("❌ You don't have permission to use this command!", ephemeral=True)
     try:
@@ -4674,7 +4873,10 @@ async def kick_member(interaction: discord.Interaction, member: discord.Member, 
 
 @bot.tree.command(name="ban", description="Ban a member from the server")
 @app_commands.describe(member="The member to ban", reason="Reason for the ban")
+@app_commands.guild_only()
 async def ban_member(interaction: discord.Interaction, member: discord.Member, reason: str = "No reason provided"):
+    if not interaction.guild:
+        return await interaction.response.send_message("Use this command in a server.", ephemeral=True)
     if not has_mod_permissions_or_override(interaction):
         return await interaction.response.send_message("❌ You don't have permission to use this command!", ephemeral=True)
     try:
@@ -4687,7 +4889,10 @@ async def ban_member(interaction: discord.Interaction, member: discord.Member, r
 
 @bot.tree.command(name="unban", description="Unban a user from the server")
 @app_commands.describe(user_id="The ID of the user to unban", reason="Reason for the unban")
+@app_commands.guild_only()
 async def unban_member(interaction: discord.Interaction, user_id: str, reason: str = "No reason provided"):
+    if not interaction.guild:
+        return await interaction.response.send_message("Use this command in a server.", ephemeral=True)
     if not has_mod_permissions_or_override(interaction):
         return await interaction.response.send_message("❌ You don't have permission to use this command!", ephemeral=True)
     try:
@@ -4706,7 +4911,10 @@ async def unban_member(interaction: discord.Interaction, user_id: str, reason: s
 
 @bot.tree.command(name="slowmode", description="Set slowmode for the current channel")
 @app_commands.describe(seconds="Slowmode delay in seconds (0 to disable)")
+@app_commands.guild_only()
 async def set_slowmode(interaction: discord.Interaction, seconds: int):
+    if not interaction.guild:
+        return await interaction.response.send_message("Use this command in a server.", ephemeral=True)
     if not has_mod_permissions_or_override(interaction):
         return await interaction.response.send_message("❌ You don't have permission to use this command!", ephemeral=True)
     try:
@@ -4722,7 +4930,10 @@ async def set_slowmode(interaction: discord.Interaction, seconds: int):
 
 @bot.tree.command(name="addrole", description="Add a role to a member")
 @app_commands.describe(member="The member to add the role to", role="The role to add", reason="Reason for adding the role")
+@app_commands.guild_only()
 async def add_role(interaction: discord.Interaction, member: discord.Member, role: discord.Role, reason: str = "No reason provided"):
+    if not interaction.guild:
+        return await interaction.response.send_message("Use this command in a server.", ephemeral=True)
     if not has_mod_permissions_or_override(interaction):
         return await interaction.response.send_message("❌ You don't have permission to use this command!", ephemeral=True)
     try:
@@ -4735,7 +4946,10 @@ async def add_role(interaction: discord.Interaction, member: discord.Member, rol
 
 @bot.tree.command(name="removerole", description="Remove a role from a member")
 @app_commands.describe(member="The member to remove the role from", role="The role to remove", reason="Reason for removing the role")
+@app_commands.guild_only()
 async def remove_role(interaction: discord.Interaction, member: discord.Member, role: discord.Role, reason: str = "No reason provided"):
+    if not interaction.guild:
+        return await interaction.response.send_message("Use this command in a server.", ephemeral=True)
     if not has_mod_permissions_or_override(interaction):
         return await interaction.response.send_message("❌ You don't have permission to use this command!", ephemeral=True)
     try:
@@ -4752,12 +4966,15 @@ async def remove_role(interaction: discord.Interaction, member: discord.Member, 
     include_bots="Whether to include bots",
     reason="Reason for adding the role"
 )
+@app_commands.guild_only()
 async def add_role_all(
     interaction: discord.Interaction,
     role: discord.Role,
     include_bots: bool = False,
     reason: str = "No reason provided",
 ):
+    if not interaction.guild:
+        return await interaction.response.send_message("Use this command in a server.", ephemeral=True)
     if not has_mod_permissions_or_override(interaction):
         return await interaction.response.send_message(
             "❌ You don't have permission to use this command!", ephemeral=True
@@ -4791,6 +5008,7 @@ async def add_role_all(
     role="Only delete messages from members with this role",
     scan_limit="How many recent messages to scan (default: amount*10, max 5000)"
 )
+@app_commands.guild_only()
 async def clear_messages(
     interaction: discord.Interaction,
     amount: int,
@@ -4804,6 +5022,8 @@ async def clear_messages(
     role: Optional[discord.Role] = None,
     scan_limit: Optional[int] = None,
 ):
+    if not interaction.guild:
+        return await interaction.response.send_message("Use this command in a server.", ephemeral=True)
     if not has_mod_permissions_or_override(interaction):
         return await interaction.response.send_message("❌ You don't have permission to use this command!", ephemeral=True)
 
