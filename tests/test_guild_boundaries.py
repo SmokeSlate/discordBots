@@ -13,11 +13,74 @@ except ModuleNotFoundError:
 _TEMP=tempfile.TemporaryDirectory()
 os.environ['SMOKEBOT_DB_PATH']=str(Path(_TEMP.name)/'test.sqlite3')
 from SmokeBot import main as m
+from SmokeBot.storage import SQLiteJSONStorage
 
 def interaction(guild_id=1):
     return NS(guild=NS(id=guild_id),user=NS(id=99,guild_permissions=NS(administrator=True,manage_messages=True,moderate_members=True)),response=NS(send_message=AsyncMock(),defer=AsyncMock()),followup=NS(send=AsyncMock()))
 
 class GuildBoundaryTests(unittest.IsolatedAsyncioTestCase):
+    async def test_simultaneous_menu_selections_create_one_ticket_per_guild(self):
+        records = {}
+        created = []
+
+        async def create_thread(**kwargs):
+            await asyncio.sleep(0)
+            thread = NS(id=len(created) + 1, mention="#ticket", add_user=AsyncMock(), send=AsyncMock())
+            created.append(thread)
+            return thread
+
+        async def select(guild_id):
+            inter = interaction(guild_id)
+            inter.user.display_name = "Customer"
+            inter.user.mention = "@customer"
+            inter.channel = NS(id=10, create_thread=create_thread)
+            inter.guild.get_thread = Mock(return_value=NS(mention="#ticket"))
+            menu = m.TicketCategorySelect()
+            menu._values = ["help"]
+            await menu.callback(inter)
+            inter.response.send_message.assert_awaited_once()
+
+        categories = m.migrate_ticket_categories({"help": {"label": "Help"}})
+        with patch.object(m, "ticket_data", records), patch.object(m, "ticket_categories", categories), \
+                patch.object(m, "save_ticket_data"):
+            await asyncio.gather(select(1), select(1), select(2))
+        self.assertEqual(len(created), 2)
+        self.assertEqual({gid: len(rows) for gid, rows in records.items()}, {"1": 1, "2": 1})
+
+    async def test_legacy_menu_and_archived_ticket_survive_database_reopen(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "tickets.sqlite"
+            db = SQLiteJSONStorage(path)
+            legacy = {"help": {"label": "Help", "desc": "Legacy"}}
+            try:
+                db.write("ticket_categories.json", legacy)
+                db.write("ticket_data.json", {"1": {"55": {"status": "open", "user_id": "99"}}})
+                categories = m.migrate_ticket_categories(db.read("ticket_categories.json", {}))
+                with patch.object(m, "ticket_categories", categories), patch.object(m, "write_json", db.write):
+                    await m.add_ticket_category.callback(interaction(1), "help", "Private", "Changed")
+            finally:
+                db.close()
+
+            db = SQLiteJSONStorage(path)
+            try:
+                categories = m.migrate_ticket_categories(db.read("ticket_categories.json", {}))
+                with patch.object(m, "ticket_categories", categories), patch.object(m, "ticket_data", {}), \
+                        patch.object(m, "read_json", db.read):
+                    m.load_ticket_data()
+                    self.assertEqual(m.get_ticket_categories(1)["help"]["label"], "Private")
+                    self.assertEqual(m.get_ticket_categories(2), legacy)
+                    inter = interaction(1)
+                    inter.guild.get_thread = Mock(return_value=None)
+                    inter.guild.fetch_channel = AsyncMock(return_value=NS(mention="<#55>"))
+                    menu = m.TicketMenuView()
+                    self.assertTrue(menu.is_persistent())
+                    self.assertTrue(m.TicketControlView().is_persistent())
+                    menu.children[0]._values = ["help"]
+                    await menu.children[0].callback(inter)
+                    self.assertIn("<#55>", inter.response.send_message.call_args.args[0])
+            finally:
+                db.close()
+
     async def test_reaction_role_removal_cannot_cross_guild(self):
         data={'123_x':{'guild_id':2}}
         with patch.object(m,'reaction_roles',data),patch.object(m,'save_reaction_roles') as save:

@@ -26,23 +26,32 @@ start_bot() {
   NEW_PID=$!
   echo "$NEW_PID" > "$PID_FILE"
   sleep 1
-  kill -0 "$NEW_PID" 2>/dev/null
+  if ! kill -0 "$NEW_PID" 2>/dev/null; then
+    rm -f "$PID_FILE"
+    return 1
+  fi
 }
 
 rollback() {
   local result=$?
+  local restore_failed=0
   trap - ERR INT TERM
   set +e
   if [[ "$REPLACEMENT_STARTED" == 1 ]]; then
     echo "Update failed; restoring previous files." >&2
     for file in "${SCRIPT_FILES[@]}"; do
       if [[ -f "$STAGING/backup/$file" ]]; then
-        mv -f "$STAGING/backup/$file" "$BOT_DIR/$file"
+        mv -f "$STAGING/backup/$file" "$BOT_DIR/$file" || restore_failed=1
       else
-        rm -f "$BOT_DIR/$file"
+        rm -f "$BOT_DIR/$file" || restore_failed=1
       fi
     done
-    rm -f "$PID_FILE"
+    rm -f "$PID_FILE" || restore_failed=1
+    if [[ "$restore_failed" == 1 ]]; then
+      trap - EXIT
+      echo "Restore incomplete. Bot not restarted. Recover remaining files from $STAGING/backup" >&2
+      exit 1
+    fi
     if [[ "$WAS_RUNNING" == 1 ]]; then
       start_bot || echo "Previous bot did not restart; manual recovery required." >&2
     fi

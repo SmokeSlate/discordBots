@@ -75,6 +75,7 @@ OAUTH_STATE_COOKIE = "smokebot_oauth_state"
 
 reaction_roles = {}
 ticket_data = {}
+pending_tickets = set()
 snippets = {}  # unified format after migration
 auto_replies = {}
 autoreply_cooldowns = {}
@@ -936,9 +937,24 @@ def ensure_script_trigger_defaults(entry: dict) -> dict:
     return entry
 
 
+SCRIPT_TRIGGER_STORE = "script_triggers_v2.json"
+
+
+def _import_legacy_script_triggers():
+    # The old API stored arbitrary client fields. Only the new store can
+    # contain an approval issued by an operator-only write.
+    legacy = read_json("script_triggers.json", {})
+    for triggers in legacy.values():
+        if isinstance(triggers, dict):
+            for entry in triggers.values():
+                if isinstance(entry, dict):
+                    entry.pop("operator_id", None)
+    return legacy
+
+
 def load_script_triggers():
     global script_triggers
-    raw = read_json("script_triggers.json", {})
+    raw = read_json(SCRIPT_TRIGGER_STORE, _import_legacy_script_triggers)
     migrated = False
 
     for guild_id, triggers in list(raw.items()):
@@ -984,13 +1000,13 @@ def load_script_triggers():
                 migrated = True
 
     if migrated:
-        write_json("script_triggers.json", raw)
+        write_json(SCRIPT_TRIGGER_STORE, raw)
 
     script_triggers = raw
 
 
 def save_script_triggers():
-    write_json("script_triggers.json", script_triggers)
+    write_json(SCRIPT_TRIGGER_STORE, script_triggers)
 
 
 def _script_api_allowed_origins() -> List[str]:
@@ -3016,14 +3032,22 @@ class TicketCategorySelect(discord.ui.Select):
         cat = get_ticket_categories(interaction.guild.id).get(selected_category)
         if not cat:
             return await interaction.response.send_message("This category is no longer available. Ask staff to post a new menu.", ephemeral=True)
-        category_display = cat["label"]
+        key = (interaction.guild.id, interaction.user.id)
+        if key in pending_tickets:
+            return await interaction.response.send_message("Your ticket request is already in progress.", ephemeral=True)
+        pending_tickets.add(key)
+        try:
+            await self._open_ticket(interaction, selected_category, cat["label"])
+        finally:
+            pending_tickets.discard(key)
 
+    async def _open_ticket(self, interaction, selected_category, category_display):
         guild_id = str(interaction.guild.id)
         user_id = str(interaction.user.id)
 
         # Prevent duplicate open tickets
         if guild_id in ticket_data:
-            for thread_id, data in ticket_data[guild_id].items():
+            for thread_id, data in list(ticket_data[guild_id].items()):
                 if data['user_id'] == user_id and data['status'] == 'open':
                     try:
                         thread = await resolve_ticket_thread(interaction.guild, thread_id, data)
@@ -3224,7 +3248,7 @@ async def list_tickets(interaction: discord.Interaction):
         return await interaction.response.send_message("❌ No tickets found for this server!", ephemeral=True)
 
     open_tickets = []
-    for thread_id, data in ticket_data[guild_id].items():
+    for thread_id, data in list(ticket_data[guild_id].items()):
         if data['status'] == 'open':
             try:
                 thread = await resolve_ticket_thread(interaction.guild, thread_id, data)

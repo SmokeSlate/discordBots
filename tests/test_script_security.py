@@ -14,6 +14,7 @@ try:
 except ModuleNotFoundError:
     raise unittest.SkipTest("Install tests/requirements.txt to run actual Discord runtime regressions")
 from SmokeBot import main as m
+from SmokeBot.storage import SQLiteJSONStorage
 from aiohttp import web
 
 
@@ -22,6 +23,55 @@ def request(query=None, cookies=None, payload=None):
 
 
 class ScriptSecurityTests(unittest.IsolatedAsyncioTestCase):
+    async def test_legacy_metadata_never_grants_approval_and_review_survives_reload(self):
+        with tempfile.TemporaryDirectory() as directory:
+            db = SQLiteJSONStorage(Path(directory) / "scripts.sqlite")
+            try:
+                payload = {"code": "pass", "pattern": "hello", "channel_ids": [123456789012345678],
+                           "operator_id": str(m.TRUSTED_SCRIPT_USER_ID)}
+                db.write("script_triggers.json", {"1": {"rule": payload}})
+                with patch.object(m, "read_json", db.read), patch.object(m, "write_json", db.write), \
+                        patch.object(m, "script_triggers", {}):
+                    m.load_script_triggers()
+                    rule = m.script_triggers["1"]["rule"]
+                    self.assertEqual(rule["channel_ids"], ["123456789012345678"])
+                    self.assertNotIn("operator_id", rule)
+                    self.assertFalse(await m.run_script_trigger("rule", rule, guild=NS(id=1)))
+                    with patch.object(m, "_script_api_can_manage_guild", AsyncMock(return_value=(True, None))):
+                        result = await m.script_api_upsert_trigger(request(payload=rule))
+                    self.assertEqual(result.status, 200)
+                    m.load_script_triggers()
+                    approved = m.script_triggers["1"]["rule"]
+                    self.assertTrue(await m.run_script_trigger("rule", approved, guild=NS(id=1)))
+                    with patch.object(m, "TRUSTED_SCRIPT_USER_ID", 777):
+                        self.assertFalse(await m.run_script_trigger("rule", approved, guild=NS(id=1)))
+            finally:
+                db.close()
+
+    async def test_operator_credentials_still_require_an_allowed_bot_guild(self):
+        req = request()
+        with patch.dict(os.environ, {"SCRIPT_MANAGER_API_KEY": ""}), \
+                patch.object(m, "ALLOWED_SCRIPT_GUILDS", {1, 3}), \
+                patch.object(m.bot, "get_guild", side_effect={1: NS(), 2: NS()}.get):
+            async def allowed(guild_id="1"):
+                return (await m._script_api_can_manage_guild(req, guild_id))[0]
+
+            self.assertFalse(await allowed())
+            req.headers["X-API-Key"] = "synthetic"
+            self.assertFalse(await allowed())
+            os.environ["SCRIPT_MANAGER_API_KEY"] = "synthetic"
+            self.assertTrue(await allowed())
+            self.assertFalse(await allowed("2"))
+            self.assertFalse(await allowed("3"))
+            req.headers = {"Authorization": "Bearer synthetic"}
+            permissions = NS(administrator=False, manage_guild=False)
+            with patch.object(m, "_discord_get_user_identity", AsyncMock(return_value={"id": str(m.TRUSTED_SCRIPT_USER_ID)})), \
+                    patch.object(m, "_script_api_get_member_for_guild", AsyncMock(return_value=NS(guild_permissions=permissions))):
+                self.assertFalse(await allowed())
+                permissions.manage_guild = True
+                self.assertTrue(await allowed())
+                self.assertFalse(await allowed("2"))
+
     async def test_unapproved_script_never_executes(self):
         self.assertFalse(await m.run_script_trigger('rule', {'code':"pass"}, guild=NS(id=1)))
 
