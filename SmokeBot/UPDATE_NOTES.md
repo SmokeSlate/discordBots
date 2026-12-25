@@ -8,4 +8,4 @@ Giveaway completion and pin storage updates are serialized within one bot proces
 
 Auto replies reserve pending cooldown buckets before sending. Failed delivery releases the reservation; successful delivery starts the cooldown. Primary-role buckets use the member's highest role rather than the shared default role. Invalid option edits leave the previous configuration intact, and duration strings must match the complete supported grammar.
 
-Isolated runtime tests require `python -m pip install -r tests/requirements.txt`, then `python -m unittest discover -s tests -p 'test_*.py'`. Existing CI omits the optional runtime and reports an explicit module skip. Local Git-history and staged-updater tests require no Discord dependency, contact no network and use disposable files plus mocked process/download commands.
+See the [release and rollback checklist](README.md) and [isolated tests](../tests/README.md). The Git history tests use a disposable local remote. The shell tests mock downloads and process launches.
