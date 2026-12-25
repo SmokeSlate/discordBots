@@ -24,7 +24,6 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from datetime import datetime, timedelta, timezone
-from types import SimpleNamespace
 from typing import Any, Dict, List, Optional, Tuple
 
 import discord
@@ -1605,10 +1604,18 @@ async def script_api_upsert_trigger(request: web.Request) -> web.Response:
         entry = _sanitize_script_entry(body)
     except (ValueError, TypeError) as exc:
         return _script_api_response(request, {"error": str(exc)}, status=400)
+    previous = entry.pop("previous_name", trigger_name)
+    if not isinstance(previous, str) or not previous.strip():
+        return _script_api_response(request, {"error": "Invalid previous name"}, status=400)
     async with script_api_lock:
-        guild_triggers = script_triggers.setdefault(guild_id, {})
+        guild_triggers = script_triggers.get(guild_id, {}).copy()
+        if previous != trigger_name:
+            if previous not in guild_triggers or trigger_name in guild_triggers:
+                return _script_api_response(request, {"error": "Script names changed or in use. Refresh and try again."}, status=409)
+            del guild_triggers[previous]
         guild_triggers[trigger_name] = entry
-        save_script_triggers()
+        write_json(SCRIPT_TRIGGER_STORE, {**script_triggers, guild_id: guild_triggers})
+        script_triggers[guild_id] = guild_triggers
 
     return _script_api_response(request, {"ok": True, "name": trigger_name, "entry": entry})
 
@@ -1787,6 +1794,10 @@ def parse_script_channel_ids(raw: Optional[str], guild: discord.Guild) -> List[i
     return deduped
 
 
+def script_is_active(entry):
+    return entry.get("enabled", True) and entry.get("operator_id") == str(TRUSTED_SCRIPT_USER_ID)
+
+
 async def run_script_trigger(
     name: str,
     entry: dict,
@@ -1799,7 +1810,7 @@ async def run_script_trigger(
     user: Optional[discord.abc.User] = None,
     member: Optional[discord.Member] = None,
 ) -> bool:
-    if not guild or not entry.get("enabled", True) or entry.get("operator_id") != str(TRUSTED_SCRIPT_USER_ID):
+    if not guild or not script_is_active(entry):
         return False
 
     code = str(entry.get("code") or "").strip()
@@ -3037,6 +3048,7 @@ class TicketCategorySelect(discord.ui.Select):
             return await interaction.response.send_message("Your ticket request is already in progress.", ephemeral=True)
         pending_tickets.add(key)
         try:
+            await interaction.response.defer(ephemeral=True, thinking=True)
             await self._open_ticket(interaction, selected_category, cat["label"])
         finally:
             pending_tickets.discard(key)
@@ -3052,9 +3064,9 @@ class TicketCategorySelect(discord.ui.Select):
                     try:
                         thread = await resolve_ticket_thread(interaction.guild, thread_id, data)
                     except (discord.Forbidden, discord.HTTPException):
-                        return await interaction.response.send_message("An existing open ticket could not be checked. Ask staff for help before creating another.", ephemeral=True)
+                        return await interaction.followup.send("An existing open ticket could not be checked. Ask staff for help before creating another.", ephemeral=True)
                     if thread:
-                        return await interaction.response.send_message(
+                        return await interaction.followup.send(
                             f"❌ You already have an open ticket: {thread.mention}",
                             ephemeral=True
                         )
@@ -3093,18 +3105,18 @@ class TicketCategorySelect(discord.ui.Select):
             await thread.send(embed=embed, view=view)
 
             # Ephemeral confirmation only — prevents public "used /ticket" message
-            await interaction.response.send_message(
+            await interaction.followup.send(
                 f"✅ Your ticket has been created: {thread.mention}",
                 ephemeral=True
             )
 
         except discord.Forbidden:
-            await interaction.response.send_message(
+            await interaction.followup.send(
                 "❌ I don't have permission to create threads!",
                 ephemeral=True
             )
         except discord.HTTPException as e:
-            await interaction.response.send_message(
+            await interaction.followup.send(
                 f"❌ Failed to create ticket: {e}",
                 ephemeral=True
             )
@@ -3247,6 +3259,7 @@ async def list_tickets(interaction: discord.Interaction):
     if guild_id not in ticket_data:
         return await interaction.response.send_message("❌ No tickets found for this server!", ephemeral=True)
 
+    await interaction.response.defer(ephemeral=True)
     open_tickets = []
     for thread_id, data in list(ticket_data[guild_id].items()):
         if data['status'] == 'open':
@@ -3267,7 +3280,7 @@ async def list_tickets(interaction: discord.Interaction):
                 open_tickets.append(f"{thread.mention} - {category_label}\n👤 {user_name} • <t:{created_ts}:R>")
 
     if not open_tickets:
-        return await interaction.response.send_message("✅ No open tickets found!", ephemeral=True)
+        return await interaction.followup.send("✅ No open tickets found!", ephemeral=True)
 
     embed = discord.Embed(
         title="🎫 Open Tickets",
@@ -3277,7 +3290,7 @@ async def list_tickets(interaction: discord.Interaction):
     if len(open_tickets) > 10:
         embed.set_footer(text=f"Showing 10 of {len(open_tickets)} open tickets")
 
-    await interaction.response.send_message(embed=embed, ephemeral=True)
+    await interaction.followup.send(embed=embed, ephemeral=True)
 
 # Category management
 @bot.tree.command(name="addticketcategory", description="Add a new ticket category")
@@ -4381,7 +4394,7 @@ async def dispatch_script_triggers_for_event(
             )
 
     for name, entry in guild_triggers.items():
-        if not entry.get("enabled", True):
+        if not script_is_active(entry):
             continue
 
         entry_event = str(entry.get("event") or "message")
@@ -4597,9 +4610,10 @@ async def handle_pin_repost(message):
 async def set_pin(interaction: discord.Interaction, content: str):
     if not interaction.guild:
         return await interaction.response.send_message("Use this command in a server.", ephemeral=True)
+    if not has_permissions_or_override(interaction):
+        return await interaction.response.send_message("❌ You don't have permission to use this command!", ephemeral=True)
+    await interaction.response.defer(ephemeral=True)
     async with pin_lock:
-        if not has_permissions_or_override(interaction):
-            return await interaction.response.send_message("❌ You don't have permission to use this command!", ephemeral=True)
         try:
             guild_id = str(interaction.guild.id)
             channel_id = str(interaction.channel.id)
@@ -4627,12 +4641,12 @@ async def set_pin(interaction: discord.Interaction, content: str):
             }
             write_json('pinned_messages.json', pinned_messages)
 
-            await interaction.response.send_message("✅ Pinned message set! It will stay at the bottom of the channel.", ephemeral=True)
+            await interaction.followup.send("✅ Pinned message set! It will stay at the bottom of the channel.", ephemeral=True)
 
         except discord.Forbidden:
-            await interaction.response.send_message("❌ I don't have permission to send messages!", ephemeral=True)
+            await interaction.followup.send("❌ I don't have permission to send messages!", ephemeral=True)
         except discord.HTTPException as e:
-            await interaction.response.send_message(f"❌ Failed to set pinned message: {e}", ephemeral=True)
+            await interaction.followup.send(f"❌ Failed to set pinned message: {e}", ephemeral=True)
 
 @bot.tree.command(name="removepin", description="Remove a pinned message (current channel)")
 @app_commands.describe(message_id="Optional: specific pinned message ID. If omitted, removes this channel's tracked pin.")
@@ -4640,9 +4654,10 @@ async def set_pin(interaction: discord.Interaction, content: str):
 async def remove_pin(interaction: discord.Interaction, message_id: Optional[str] = None):
     if not interaction.guild:
         return await interaction.response.send_message("Use this command in a server.", ephemeral=True)
+    if not has_permissions_or_override(interaction):
+        return await interaction.response.send_message("❌ You don't have permission to use this command!", ephemeral=True)
+    await interaction.response.defer(ephemeral=True)
     async with pin_lock:
-        if not has_permissions_or_override(interaction):
-            return await interaction.response.send_message("❌ You don't have permission to use this command!", ephemeral=True)
 
         pinned_messages = load_pinned_messages()
         channel_id = str(interaction.channel.id)
@@ -4661,9 +4676,9 @@ async def remove_pin(interaction: discord.Interaction, message_id: Optional[str]
                     await try_delete(mid)
                     del pinned_messages[str(mid)]
                     write_json('pinned_messages.json', pinned_messages)
-                    return await interaction.response.send_message("✅ Pinned message removed!", ephemeral=True)
+                    return await interaction.followup.send("✅ Pinned message removed!", ephemeral=True)
                 else:
-                    return await interaction.response.send_message("❌ This is not a tracked pinned message for this channel!", ephemeral=True)
+                    return await interaction.followup.send("❌ This is not a tracked pinned message for this channel!", ephemeral=True)
             else:
                 removed_any = False
                 for pin_id, data in list(pinned_messages.items()):
@@ -4673,15 +4688,15 @@ async def remove_pin(interaction: discord.Interaction, message_id: Optional[str]
                         removed_any = True
                 write_json('pinned_messages.json', pinned_messages)
                 if removed_any:
-                    return await interaction.response.send_message("✅ Channel pinned message removed!", ephemeral=True)
+                    return await interaction.followup.send("✅ Channel pinned message removed!", ephemeral=True)
                 else:
-                    return await interaction.response.send_message("❌ No tracked pinned message in this channel!", ephemeral=True)
+                    return await interaction.followup.send("❌ No tracked pinned message in this channel!", ephemeral=True)
         except ValueError:
-            return await interaction.response.send_message("❌ Invalid message ID!", ephemeral=True)
+            return await interaction.followup.send("❌ Invalid message ID!", ephemeral=True)
         except discord.Forbidden:
-            return await interaction.response.send_message("❌ I don't have permission to delete messages!", ephemeral=True)
+            return await interaction.followup.send("❌ I don't have permission to delete messages!", ephemeral=True)
         except discord.HTTPException as e:
-            return await interaction.response.send_message(f"❌ Failed to remove pinned message: {e}", ephemeral=True)
+            return await interaction.followup.send(f"❌ Failed to remove pinned message: {e}", ephemeral=True)
 
 @bot.tree.command(name="listpins", description="Show the pinned message(s) for this channel")
 @app_commands.guild_only()
@@ -4797,15 +4812,22 @@ async def handle_raw_reaction(payload, *, adding):
                 logger.warning("Reaction role update failed for message %s", payload.message_id)
     # Fetch only when a configured reaction script needs the message context.
     event_name = "reaction_add" if adding else "reaction_remove"
-    if not any(entry.get("enabled", True) and entry.get("event") == event_name for entry in script_triggers.get(str(guild.id), {}).values()):
+    if not script_guild_allowed(guild) or not any(
+        script_is_active(entry) and entry.get("event") == event_name
+        and script_entry_channel_allowed(entry, payload.channel_id)
+        for entry in script_triggers.get(str(guild.id), {}).values()
+    ):
         return
     try:
         channel = guild.get_channel_or_thread(payload.channel_id) or await guild.fetch_channel(payload.channel_id)
         message = await channel.fetch_message(payload.message_id)
     except (discord.NotFound, discord.Forbidden, discord.HTTPException):
         return
-    await dispatch_script_triggers_for_event(guild, event_name=event_name,
-        reaction=SimpleNamespace(message=message, emoji=payload.emoji), user=member)
+    reaction = next((r for r in message.reactions if str(r.emoji) == str(payload.emoji)), None)
+    if reaction is None:
+        # A last removal can leave no reaction on the fetched message.
+        reaction = discord.Reaction(message=message, emoji=payload.emoji, data={"count": 0, "me": False})
+    await dispatch_script_triggers_for_event(guild, event_name=event_name, reaction=reaction, user=member)
 
 
 @bot.event

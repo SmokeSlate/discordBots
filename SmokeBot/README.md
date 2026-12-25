@@ -10,7 +10,7 @@ See [isolated tests](../tests/README.md) for the dependency and build commands.
 
 ## Release checklist
 
-- [ ] Confirm the release contains all three drafts and the local integration fixes. Pin the bot modules and script manager assets to the same reviewed revision. Keep automatic updates disabled during the rollout.
+- [ ] Pin the bot modules and script manager assets to the same reviewed revision. Keep automatic updates disabled during the rollout. Pause edits until both components are updated. The editor now sends the previous script name to the API so it can rename a trigger in one write.
 - [ ] Verify `TRUSTED_SCRIPT_USER_ID` and `ALLOWED_SCRIPT_GUILDS` in `main.py`. They are source constants. The OAuth operator needs Manage Server or Administrator. Leave `SCRIPT_MANAGER_API_KEY` unset unless a host operator needs it. Rotate any key previously shared with guild managers. Approved Python has full host access.
 - [ ] Set an explicit `SCRIPT_MANAGER_ORIGIN` and `SCRIPT_MANAGER_SITE_ORIGIN` for the editor. Verify the HTTPS `SCRIPT_MANAGER_PUBLIC_BASE`, Discord client ID and secret, and registered redirect ending in `/api/script-auth/callback`. Check the secure cookie through a browser on an authorized test installation.
 - [ ] Stop writes. Save the previous code, configuration and a consistent SQLite backup using SQLite's backup API. Verify the backup opens and passes `PRAGMA integrity_check`. Preserve any legacy JSON inputs. Confirm one process owns the database and verify the PID before using the updater.

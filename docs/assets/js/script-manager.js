@@ -514,6 +514,7 @@ document.addEventListener("DOMContentLoaded", () => {
       const guildId = requireLoadedGuild();
       const originalName = editingName;
       const payload = {
+        ...(originalName && originalName !== name ? { previous_name: originalName } : {}),
         event: fields.event.value,
         pattern: fields.pattern.value.trim(),
         match_type: fields.matchType.value,
@@ -526,13 +527,6 @@ document.addEventListener("DOMContentLoaded", () => {
         method: "PUT",
         body: JSON.stringify(payload),
       });
-
-      if (!workspaceIsCurrent(guildId, generation)) return;
-      if (originalName && originalName !== name) {
-        await apiRequest(`/api/script-triggers/${guildId}/${encodeURIComponent(originalName)}`, {
-          method: "DELETE",
-        });
-      }
 
       if (!workspaceIsCurrent(guildId, generation)) return;
       editingName = name;

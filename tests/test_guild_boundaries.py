@@ -38,7 +38,7 @@ class GuildBoundaryTests(unittest.IsolatedAsyncioTestCase):
             menu = m.TicketCategorySelect()
             menu._values = ["help"]
             await menu.callback(inter)
-            inter.response.send_message.assert_awaited_once()
+            self.assertEqual(inter.response.send_message.await_count + inter.followup.send.await_count, 1)
 
         categories = m.migrate_ticket_categories({"help": {"label": "Help"}})
         with patch.object(m, "ticket_data", records), patch.object(m, "ticket_categories", categories), \
@@ -77,7 +77,7 @@ class GuildBoundaryTests(unittest.IsolatedAsyncioTestCase):
                     self.assertTrue(m.TicketControlView().is_persistent())
                     menu.children[0]._values = ["help"]
                     await menu.children[0].callback(inter)
-                    self.assertIn("<#55>", inter.response.send_message.call_args.args[0])
+                    self.assertIn("<#55>", inter.followup.send.call_args.args[0])
             finally:
                 db.close()
 
@@ -136,14 +136,43 @@ class GuildBoundaryTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_archived_ticket_fetch_still_blocks_duplicate(self):
         inter=interaction();thread=NS(mention='<#5>')
-        inter.guild.get_thread=Mock(return_value=None);inter.guild.fetch_channel=AsyncMock(return_value=thread)
+        async def fetch(_):
+            inter.response.defer.assert_awaited_once_with(ephemeral=True, thinking=True)
+            return thread
+        inter.guild.get_thread=Mock(return_value=None);inter.guild.fetch_channel=AsyncMock(side_effect=fetch)
         inter.channel=NS(create_thread=AsyncMock())
         select=m.TicketCategorySelect();select._values=['other']
         with patch.object(m,'ticket_data',{'1':{'5':{'user_id':'99','status':'open'}}}):
             await select.callback(inter)
         inter.guild.fetch_channel.assert_awaited_once_with(5)
         inter.channel.create_thread.assert_not_called()
-        self.assertIn('<#5>',inter.response.send_message.call_args.args[0])
+        self.assertIn('<#5>',inter.followup.send.call_args.args[0])
+
+    async def test_list_tickets_defers_before_archive_lookup(self):
+        inter = interaction()
+        inter.guild.get_thread = Mock(return_value=None)
+        async def fetch(_):
+            inter.response.defer.assert_awaited_once_with(ephemeral=True)
+            raise discord.Forbidden(NS(status=403, reason="Forbidden"), "blocked")
+        inter.guild.fetch_channel = fetch
+        with patch.object(m, "ticket_data", {"1": {"55": {"status": "open"}}}):
+            await m.list_tickets.callback(inter)
+        self.assertIn("55", inter.followup.send.call_args.kwargs["embed"].description)
+
+    async def test_pin_commands_defer_before_waiting_on_another_writer(self):
+        for command, args in [(m.set_pin, ("text",)), (m.remove_pin, ())]:
+            inter = interaction()
+            inter.channel = NS(id=2, send=AsyncMock(return_value=NS(id=9)))
+            lock = asyncio.Lock()
+            with patch.object(m, "pin_lock", lock), patch.object(m, "load_pinned_messages", return_value={}), \
+                    patch.object(m, "write_json"):
+                async with lock:
+                    task = asyncio.create_task(command.callback(inter, *args))
+                    await asyncio.sleep(0)
+                    deferred_before_release = inter.response.defer.await_count
+                await task
+                self.assertEqual(deferred_before_release, 1)
+                inter.followup.send.assert_awaited_once()
 
     async def test_legacy_categories_copy_without_shared_mutation(self):
         legacy={'old':{'label':'Old','desc':'Legacy'}}
@@ -185,15 +214,24 @@ class GuildBoundaryTests(unittest.IsolatedAsyncioTestCase):
         member=NS(bot=False,add_roles=AsyncMock(),remove_roles=AsyncMock())
         role=NS(id=7)
         message=NS(id=123)
+        reaction = discord.Reaction(message=message, emoji="x", data={"me": False, "count": 2})
+        message.reactions = [reaction]
         channel=NS(fetch_message=AsyncMock(return_value=message))
         guild=NS(id=1,get_member=Mock(return_value=None),fetch_member=AsyncMock(return_value=member),get_role=Mock(return_value=role),get_channel_or_thread=Mock(return_value=channel))
         payload=NS(guild_id=1,user_id=99,message_id=123,channel_id=10,emoji='x')
-        with patch.object(m.bot,'get_guild',return_value=guild),patch.object(m,'reaction_roles',{'123_x':{'guild_id':1,'role_id':7}}),patch.object(m,'script_triggers',{'1':{'rule':{'event':'reaction_add'}}}),patch.object(m,'dispatch_script_triggers_for_event',AsyncMock()) as dispatch:
+        rule = {"event": "reaction_add", "operator_id": str(m.TRUSTED_SCRIPT_USER_ID)}
+        with patch.object(m.bot,'get_guild',return_value=guild),patch.object(m,'reaction_roles',{'123_x':{'guild_id':1,'role_id':7}}),patch.object(m,'script_triggers',{'1':{'rule':rule}}),patch.object(m,'dispatch_script_triggers_for_event',AsyncMock()) as dispatch, patch.object(m, "ALLOWED_SCRIPT_GUILDS", {1}):
             await m.on_raw_reaction_add(payload)
             member.add_roles.assert_awaited_once_with(role)
             dispatch.assert_awaited_once()
+            self.assertIs(dispatch.await_args.kwargs["reaction"], reaction)
+            rule["event"] = "reaction_remove"
+            message.reactions = []
             await m.on_raw_reaction_remove(payload)
             member.remove_roles.assert_awaited_once_with(role)
+            removed = dispatch.await_args.kwargs["reaction"]
+            self.assertIsInstance(removed, discord.Reaction)
+            self.assertEqual(removed.count, 0)
         self.assertFalse(hasattr(m,'on_reaction_add'),'cached and raw handlers must not double-dispatch')
 
     async def test_missing_thread_reconciles_but_forbidden_does_not(self):

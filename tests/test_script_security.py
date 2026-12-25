@@ -23,6 +23,36 @@ def request(query=None, cookies=None, payload=None):
 
 
 class ScriptSecurityTests(unittest.IsolatedAsyncioTestCase):
+    async def test_rename_commits_once_and_rejects_missing_or_occupied_names(self):
+        initial = {"1": {"old": {"code": "pass"}, "occupied": {}}, "2": {"old": {}}}
+        req = request(payload={"previous_name": "old", "code": "pass", "pattern": "sample"})
+        with patch.object(m, "script_triggers", initial), patch.object(m, "write_json") as write, \
+                patch.object(m, "_script_api_can_manage_guild", AsyncMock(return_value=(True, None))):
+            req.match_info["name"] = "occupied"
+            self.assertEqual((await m.script_api_upsert_trigger(req)).status, 409)
+            write.assert_not_called()
+            req.match_info["name"] = "new"
+            self.assertEqual((await m.script_api_upsert_trigger(req)).status, 200)
+            self.assertEqual(set(initial["1"]), {"new", "occupied"})
+            self.assertNotIn("previous_name", initial["1"]["new"])
+            self.assertEqual(initial["2"], {"old": {}})
+            req.match_info["name"] = "another"
+            self.assertEqual((await m.script_api_upsert_trigger(req)).status, 409)
+            write.assert_called_once_with(m.SCRIPT_TRIGGER_STORE, initial)
+
+    async def test_unapproved_entries_skip_match_and_reaction_fetch(self):
+        guild = NS(id=1, get_member=NS, get_channel_or_thread=NS)
+        payload = NS(guild_id=1, user_id=5, message_id=42, channel_id=2, emoji="x", member=NS(bot=False))
+        message = NS(content="sample", channel=NS(id=2))
+        entries = {"1": {"old": {"event": "message"}, "reaction": {"event": "reaction_add"}}}
+        with patch.object(m, "ALLOWED_SCRIPT_GUILDS", {1}), patch.object(m, "script_triggers", entries), \
+                patch.object(m, "trigger_match_text", return_value=None) as match, \
+                patch.object(m.bot, "get_guild", return_value=guild), patch.object(guild, "get_channel_or_thread") as channel:
+            await m.dispatch_script_triggers_for_event(guild, event_name="message", message=message)
+            match.assert_not_called()
+            await m.on_raw_reaction_add(payload)
+            channel.assert_not_called()
+
     async def test_legacy_metadata_never_grants_approval_and_review_survives_reload(self):
         with tempfile.TemporaryDirectory() as directory:
             db = SQLiteJSONStorage(Path(directory) / "scripts.sqlite")

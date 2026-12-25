@@ -18,11 +18,17 @@ class Element {
    for (const field of ['name','pattern','channel_ids','code']) el(field).value='';
  };
  const storage=new Map([['smokebot-discord-access-token-v2','synthetic']]);
- const calls=[]; let pending; let pendingDelete;
+ const calls=[]; let pending; let pendingDelete; let pendingSave;
  const harmless='<b>format marker</b>';
  const triggers={[harmless]:{event:'message',pattern:harmless,code:'pass',channel_ids:['123456789012345678']}};
  let guilds=[{id:'1',name:'A'},{id:'2',name:'B'}];
- const fetch=async(url,opts={})=>{calls.push({url,opts});if(pendingDelete && opts.method==='DELETE')return new Promise(r=>{pendingDelete.resolve=r;});if(pending&&url.endsWith('/2')) return new Promise(r=>{pending.resolve=r;});return {ok:true,json:async()=>url.includes('users/@me')?{username:'synthetic'}:url.endsWith('/guilds')?{guilds}:{triggers}};};
+ const fetch=async(url,opts={})=>{
+   calls.push({url,opts});
+   if(pendingSave && opts.method==='PUT')return new Promise(r=>{pendingSave.resolve=r;});
+   if(pendingDelete && opts.method==='DELETE')return new Promise(r=>{pendingDelete.resolve=r;});
+   if(pending&&url.endsWith('/2')) return new Promise(r=>{pending.resolve=r;});
+   return {ok:true,json:async()=>url.includes('users/@me')?{username:'synthetic'}:url.endsWith('/guilds')?{guilds}:{triggers}};
+ };
  let ready;const context={document:{getElementById:el,createElement:t=>new Element(t),addEventListener:(e,fn)=>{ready=fn;}},window:{location:{origin:'https://example.com',pathname:'/scripts/',hash:''},confirm:()=>true},localStorage:{getItem:k=>storage.get(k)||null,setItem:(k,v)=>storage.set(k,v),removeItem:k=>storage.delete(k)},fetch,URL,URLSearchParams,history:{replaceState(){}},console};
  vm.runInNewContext(fs.readFileSync('docs/assets/js/script-manager.js','utf8'),context);ready();
  const tick=()=>new Promise(r=>setImmediate(r));await tick();await tick();
@@ -34,9 +40,15 @@ class Element {
  assert(walk(list).every(n=>!n.innerHTML.includes(harmless)),'metadata must never enter innerHTML');
  await list.fire('click',{target:{closest:()=>({dataset:{action:'edit',name:harmless}})}});
  el('channel_ids').value='123456789012345678';el('name').value='test';el('pattern').value='hi';el('code').value='pass';
- await el('script-form').fire('submit');
+ pendingSave={};
+ const saving=el('script-form').fire('submit');
+ await tick();
  const put=calls.find(c=>c.opts.method==='PUT');assert.deepEqual(JSON.parse(put.opts.body).channel_ids,['123456789012345678']);
  el('guild_id').value='2';await el('guild_id').fire('change');
+ pendingSave.resolve({ok:true,json:async()=>({})});await saving;
+ assert.equal(JSON.parse(put.opts.body).previous_name,harmless,'rename must use a single guild-scoped write');
+ assert.equal(calls.filter(c=>c.opts.method==='DELETE').length,0);
+ assert.equal(el('name').value,'');
  const before=calls.filter(c=>c.opts.method==='PUT'||c.opts.method==='DELETE').length;
  el('name').value='stale';await el('script-form').fire('submit');
  assert.equal(calls.filter(c=>c.opts.method==='PUT'||c.opts.method==='DELETE').length,before,'switching guild must block stale save');

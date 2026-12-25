@@ -20,24 +20,47 @@ STAGING="$(mktemp -d "$BOT_DIR/.smokebot-update.XXXXXX")"
 mkdir "$STAGING/download" "$STAGING/backup"
 REPLACEMENT_STARTED=0
 WAS_RUNNING=0
+NEW_PID=""
 
 start_bot() {
   nohup python3 "$MAIN_FILE" > "$LOG_FILE" 2>&1 &
   NEW_PID=$!
-  echo "$NEW_PID" > "$PID_FILE"
-  sleep 1
+  echo "$NEW_PID" > "$PID_FILE" || return 1
+  sleep 1 || return 1
   if ! kill -0 "$NEW_PID" 2>/dev/null; then
+    wait "$NEW_PID" || true
+    NEW_PID=""
     rm -f "$PID_FILE"
     return 1
   fi
 }
 
+stop_candidate() {
+  [[ -n "$NEW_PID" ]] || return 0
+  if kill -0 "$NEW_PID" 2>/dev/null; then
+    kill "$NEW_PID" 2>/dev/null || true
+    for attempt in {1..40}; do
+      if ! kill -0 "$NEW_PID" 2>/dev/null; then break; fi
+      sleep 0.25
+    done
+    if kill -0 "$NEW_PID" 2>/dev/null; then return 1; fi
+  fi
+  wait "$NEW_PID" 2>/dev/null || true
+  NEW_PID=""
+}
+
 rollback() {
-  local result=$?
+  local result=${1:-$?}
   local restore_failed=0
-  trap - ERR INT TERM
+  trap - ERR
+  trap '' INT TERM
   set +e
   if [[ "$REPLACEMENT_STARTED" == 1 ]]; then
+    if ! stop_candidate; then
+      trap - EXIT
+      echo "Candidate $NEW_PID did not stop. Refusing rollback. Backups retained at $STAGING/backup" >&2
+      exit 1
+    fi
     echo "Update failed; restoring previous files." >&2
     for file in "${SCRIPT_FILES[@]}"; do
       if [[ -f "$STAGING/backup/$file" ]]; then
@@ -53,14 +76,18 @@ rollback() {
       exit 1
     fi
     if [[ "$WAS_RUNNING" == 1 ]]; then
-      start_bot || echo "Previous bot did not restart; manual recovery required." >&2
+      trap - INT TERM
+      if ! start_bot; then
+        if stop_candidate; then rm -f "$PID_FILE"; fi
+        echo "Previous bot did not restart cleanly; manual recovery required." >&2
+      fi
     fi
   fi
   exit "${result:-1}"
 }
 trap 'rm -rf "$STAGING"' EXIT
 trap rollback ERR
-trap 'false' INT TERM
+trap 'rollback 1' INT TERM
 
 # Download and validate every module before touching live files or process state.
 echo "Staging bot files..."

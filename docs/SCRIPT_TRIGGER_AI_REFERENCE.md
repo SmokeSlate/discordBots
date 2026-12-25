@@ -85,6 +85,7 @@ __script_async_entry__ = main()
 ### `reaction_add` and `reaction_remove`
 
 - Pattern matching is applied to `str(reaction.emoji)`.
+- The bot fetches the message for approved reaction triggers. If the reaction has already disappeared, the script receives a `discord.Reaction` with the event emoji and a count of zero.
 
 ### `member_join` and `member_leave`
 
