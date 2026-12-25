@@ -98,7 +98,7 @@
             <div class="section-header manager-panel__header">
               <div class="eyebrow">Access</div>
               <h2 class="text-3xl md:text-4xl font-bold text-white">Sign in to open the workspace</h2>
-              <p>Authenticate with Discord first. The editor and server data stay hidden until you are signed in.</p>
+              <p>Only the host operator can manage scripts. Approved Python runs with full access to the bot host.</p>
             </div>
             <div class="manager-login-card">
               <p id="login-status" class="manager-login-status text-sm text-green-400">
@@ -150,8 +150,8 @@
                 </div>
               </div>
               <p class="text-subtle text-sm manager-tip">
-                Tip: if a server is missing, confirm you have "Manage Server"
-                permission and that scripts are enabled for that guild.
+                Sign in as the host operator. The bot must belong to the server,
+                scripts must be enabled there, and you need Manage Server permission.
               </p>
               <p id="session-status" class="manager-session-status text-sm text-green-400">
                 Choose a server to load scripts.

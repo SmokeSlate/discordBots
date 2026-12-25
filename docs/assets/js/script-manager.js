@@ -279,15 +279,19 @@ document.addEventListener("DOMContentLoaded", () => {
     workspaceGate.classList.toggle("hidden", !authenticated);
   };
 
-  const resetWorkspace = () => {
-    guildSelect.innerHTML = '<option value="">Select a server</option>';
-    userField.value = "";
+  const clearGuildEditor = () => {
     cachedScripts = {};
     loadedGuildId = null;
     loadGeneration += 1;
     resetForm();
     renderList();
     setFormEnabled(false);
+  };
+
+  const resetWorkspace = () => {
+    guildSelect.innerHTML = '<option value="">Select a server</option>';
+    userField.value = "";
+    clearGuildEditor();
   };
 
   const resetForm = () => {
@@ -441,7 +445,10 @@ document.addEventListener("DOMContentLoaded", () => {
 
   const fetchManageableGuilds = async () => {
     const response = await apiRequest("/api/script-triggers/guilds");
+    const previousGuild = guildSelect.value;
     renderGuildOptions(response.guilds || []);
+    // Rebuilding the select can change the server without a change event.
+    if (previousGuild !== guildSelect.value) clearGuildEditor();
   };
 
   configForm.addEventListener("submit", async (event) => {
@@ -488,12 +495,7 @@ document.addEventListener("DOMContentLoaded", () => {
 
   guildSelect.addEventListener("change", () => {
     setSelectedGuild(guildSelect.value);
-    loadGeneration += 1;
-    loadedGuildId = null;
-    cachedScripts = {};
-    resetForm();
-    renderList();
-    setFormEnabled(false);
+    clearGuildEditor();
     setSessionStatus("Load this server before editing scripts.");
   });
 

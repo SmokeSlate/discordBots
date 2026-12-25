@@ -14,11 +14,15 @@ class Element {
 }
 (async()=>{
  const elements={}; const el=id=>elements[id]||(elements[id]=new Element());
+ el('script-form').reset=()=>{
+   for (const field of ['name','pattern','channel_ids','code']) el(field).value='';
+ };
  const storage=new Map([['smokebot-discord-access-token-v2','synthetic']]);
  const calls=[]; let pending; let pendingDelete;
  const harmless='<b>format marker</b>';
  const triggers={[harmless]:{event:'message',pattern:harmless,code:'pass',channel_ids:['123456789012345678']}};
- const fetch=async(url,opts={})=>{calls.push({url,opts});if(pendingDelete && opts.method==='DELETE')return new Promise(r=>{pendingDelete.resolve=r;});if(pending&&url.endsWith('/2')) return new Promise(r=>{pending.resolve=r;});return {ok:true,json:async()=>url.includes('users/@me')?{username:'synthetic'}:url.endsWith('/guilds')?{guilds:[{id:'1',name:'A'},{id:'2',name:'B'}]}:{triggers}};};
+ let guilds=[{id:'1',name:'A'},{id:'2',name:'B'}];
+ const fetch=async(url,opts={})=>{calls.push({url,opts});if(pendingDelete && opts.method==='DELETE')return new Promise(r=>{pendingDelete.resolve=r;});if(pending&&url.endsWith('/2')) return new Promise(r=>{pending.resolve=r;});return {ok:true,json:async()=>url.includes('users/@me')?{username:'synthetic'}:url.endsWith('/guilds')?{guilds}:{triggers}};};
  let ready;const context={document:{getElementById:el,createElement:t=>new Element(t),addEventListener:(e,fn)=>{ready=fn;}},window:{location:{origin:'https://example.com',pathname:'/scripts/',hash:''},confirm:()=>true},localStorage:{getItem:k=>storage.get(k)||null,setItem:(k,v)=>storage.set(k,v),removeItem:k=>storage.delete(k)},fetch,URL,URLSearchParams,history:{replaceState(){}},console};
  vm.runInNewContext(fs.readFileSync('docs/assets/js/script-manager.js','utf8'),context);ready();
  const tick=()=>new Promise(r=>setImmediate(r));await tick();await tick();
@@ -61,5 +65,12 @@ class Element {
  pendingDelete.resolve({ok:true,json:async()=>({})});await deleting;
  assert.equal(el('code').value,'B unsaved draft','old deletion must preserve the newly selected server editor');
  assert.equal(calls.filter(call=>call.url.endsWith('/2') && !call.opts.method).length,bLoads,'old deletion must not refresh a different server');
+ await el('refresh-list').fire('click');
+ assert.equal(el('code').value,'B unsaved draft','refreshing the same guild preserves the draft');
+ guilds=[{id:'1',name:'A'}];
+ await el('refresh-list').fire('click');
+ assert.equal(el('guild_id').value,'1');
+ assert.equal(el('code').value,'','losing access to B must not carry its draft into A');
+ assert.equal(el('name').value,'');
  console.log('script manager DOM regressions passed');
 })().catch(e=>{console.error(e);process.exitCode=1;});
