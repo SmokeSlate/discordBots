@@ -10,6 +10,7 @@ import discord
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 from SmokeBot import discord_logs as logs
+from SmokeBot.script_extensions import ScriptExtensions
 
 
 class LogRequests(IsolatedAsyncioTestCase):
@@ -26,7 +27,7 @@ class LogRequests(IsolatedAsyncioTestCase):
         self.url = logs.PREFIX + self.token
         logs.bind(self.url, self.channel, support=False, source=89)
         app = web.Application()
-        logs.register(app, self.bot)
+        ScriptExtensions("mbf").register_routes(app, self.bot)
         self.client = TestClient(TestServer(app))
         await self.client.start_server()
         self.addAsyncCleanup(self.client.close)

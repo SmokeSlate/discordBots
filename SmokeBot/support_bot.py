@@ -104,7 +104,7 @@ class SupportBot(discord.Client):
                 if len(parts) > 1:
                     if not message.channel.permissions_for(message.author).manage_messages:
                         raise ValueError("Requires Manage Messages")
-                    step = message_step(parts)
+                    step = message_step(parts[1].lower(), parts[2] if len(parts) == 3 else None)
                     text = await library_request(step, message.channel)
                 else:
                     text = await request_text("diagnostic", message.channel)

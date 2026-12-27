@@ -147,7 +147,29 @@ All helpers below return an `asyncio.Task` because the runtime wraps them with `
 - `fetch_member_info(user_id)`: return a dict with member metadata, or `None`
 - `set_channel_topic(topic)`: set the current text channel topic
 - `resolve_snippet(text)`: resolve snippet content through the bot's snippet system
-- `await diagnostic_request()` creates the review message for the `logcode` message trigger. Use the code in `SmokeBot/scripts/logcode.py` with the pattern in its header. Each invocation binds one request to the originating Discord channel. Never reuse a review URL. The dedicated support bot handles linked support threads.
+
+### Optional message helpers
+
+Run `/script docs` to see which helpers the operator enabled. Any trigger named by the guild can call these helpers on a human `message` event. Bots, webhooks and other event types do not receive them.
+
+To add a helper, install a trusted Python module in `SmokeBot/script_extensions/`. For example, save this as `greeter.py` and set `SMOKEBOT_SCRIPT_EXTENSIONS=greeter` before startup.
+
+```python
+async def greet(message, greeting):
+    return f"{greeting}, {message.author.display_name}!"
+
+message_helpers = {"greet": greet}
+```
+
+A script can now use `await reply(await greet("Hi"))` inside its async entry point. SmokeBot supplies the current Discord message. Keep helper names unique and avoid built-ins and existing globals. To enable multiple modules, separate their names with commas.
+
+Modules run with the bot's privileges. Only install code the host operator trusts. A module can define any of these hooks.
+
+- `register_routes(app, bot)` adds aiohttp routes at startup. Authenticate each callback and validate its input.
+- `skip_message(message)` returns true to skip all handling, for example when another client owns a channel.
+- `async before_snippets(message, snippets)` runs after trigger dispatch. Return true to consume the message before ordinary snippets run.
+
+With no modules enabled, SmokeBot registers no extension routes or helpers. The script editor cannot select modules. Validate permissions inside each privileged helper, even if the calling script checks them too.
 
 ### Moderation helpers
 
@@ -234,7 +256,11 @@ __script_async_entry__ = main()
 
 ### Quest library requests
 
-Use `/library` in a linked support thread or the `logcode` message trigger in an allowed server channel. The new requests require Manage Messages. The existing `!logcode` still requests a diagnostic. To accept arguments, use the pattern in the header of `SmokeBot/scripts/logcode.py`. Existing exact-match patterns continue to accept only the original command.
+Before upgrading an existing support host, set `SMOKEBOT_SCRIPT_EXTENSIONS=mbf` and `SUPPORT_GUILD_ID` to the support server's numeric ID in SmokeBot's environment. Keep `SUPPORT_CHAT_CHANNEL_ID` and the shared bridge key configured. The extension provides both the support chat gateway and the Discord delivery routes. Leave it disabled on unrelated installations.
+
+Use `/library` in a linked support thread. For a regular channel, install `SmokeBot/scripts/logcode.py` as a message trigger with the regex in its header. You can change the trigger name and prefix. Existing exact-match scripts using `await diagnostic_request()` still work. Update both the script and pattern to accept arguments.
+
+Scripts can use `await mbf_request()` for a diagnostic or `await mbf_request("config-read", "Demo.json")` for a staff request. Library actions require Manage Messages. The helper binds each link to the triggering message and channel. Always create a fresh link.
 
 Examples include `!logcode song-list`, `!logcode song-info 123ab (Demo)`, `!logcode config-read Demo.json`, `!logcode config-edit Demo.json Show Trail false`, `!logcode song-add 123ab` and `!logcode playlist-add 123`. Use the slash command to see every action. Never paste file contents, credentials or shell commands into a request.
 

@@ -29,14 +29,12 @@ from discord import app_commands
 from discord.ext import commands
 
 try:
-    from . import support_commands
-    from . import support_bridge
+    from .script_extensions import ScriptExtensions
     from .auto_update import apply_git_update, get_git_update_status
     from .storage import migrate_legacy_json_files, read_json, write_json
     from .chat_utils import get_or_create_message_thread, resolve_archive_duration
 except ImportError:
-    import support_commands
-    import support_bridge
+    from script_extensions import ScriptExtensions
     from auto_update import apply_git_update, get_git_update_status
     from storage import migrate_legacy_json_files, read_json, write_json
     from chat_utils import get_or_create_message_thread, resolve_archive_duration
@@ -64,6 +62,7 @@ intents.reactions = True
 
 bot = commands.Bot(command_prefix='!', intents=intents)
 logger = logging.getLogger("smokebot")
+extensions = ScriptExtensions(os.getenv("SMOKEBOT_SCRIPT_EXTENSIONS", ""))
 script_api_runner: Optional[web.AppRunner] = None
 script_api_sites: List[web.BaseSite] = []
 script_api_lock = asyncio.Lock()
@@ -1017,10 +1016,6 @@ def _script_api_response(request: web.Request, payload: Any, status: int = 200) 
     return web.json_response(payload, status=status, headers=_script_api_response_headers(request))
 
 
-async def support_chat_relay_message(request: web.Request) -> web.Response:
-    return await support_bridge.relay_message(request, bot, gateway=True)
-
-
 def _script_api_bot_has_guild(guild_id: str) -> bool:
     try:
         guild_int = int(guild_id)
@@ -1382,10 +1377,7 @@ async def start_script_manager_api():
     app.router.add_get("/api/script-triggers/{guild_id}", script_api_get_triggers)
     app.router.add_put("/api/script-triggers/{guild_id}/{name}", script_api_upsert_trigger)
     app.router.add_delete("/api/script-triggers/{guild_id}/{name}", script_api_delete_trigger)
-    app.router.add_post("/api/support-chat/messages", support_chat_relay_message)
-    app.router.add_put("/api/support-chat/messages", support_chat_relay_message)
-
-    support_commands.discord_logs.register(app, bot)
+    extensions.register_routes(app, bot)
     script_api_runner = web.AppRunner(app, access_log=None)
     await script_api_runner.setup()
     hosts_raw = os.getenv("SCRIPT_MANAGER_API_HOST", "0.0.0.0,::").strip() or "0.0.0.0,::"
@@ -2518,17 +2510,6 @@ async def run_script_trigger(
         "asyncio": asyncio,
     }
 
-    if name == "logcode" and message and event_name == "message" and not message.webhook_id:
-        async def diagnostic_request():
-            parts = message.content.strip().split(maxsplit=2)
-            if len(parts) > 1:
-                if not message.guild or not message.channel.permissions_for(message.author).manage_messages:
-                    raise ValueError("Requires Manage Messages")
-                step = support_commands.message_step(parts)
-                return await support_commands.library_request(step, message.channel, support=False, source=message.id)
-            return await support_commands.request_text("diagnostic", message.channel, support=False, source=message.id)
-        globals_dict["diagnostic_request"] = diagnostic_request
-
     if is_trusted_user:
         globals_dict.update(
             {
@@ -2541,6 +2522,8 @@ async def run_script_trigger(
         )
 
     try:
+        if event_name == "message" and message and not message.webhook_id and not message.author.bot:
+            extensions.bind_helpers(globals_dict, message)
         # Use one shared namespace so top-level defs remain visible to
         # async tasks/functions created by user scripts.
         exec(code, globals_dict, globals_dict)
@@ -3891,6 +3874,12 @@ async def script_docs(interaction: discord.Interaction):
         ),
         inline=False,
     )
+    if extensions.helpers:
+        embed.add_field(
+            name="Extra helpers for human message triggers",
+            value=", ".join(f"`{key}`" for key in sorted(extensions.helpers))[:1024],
+            inline=False,
+        )
     embed.add_field(
         name="Thread helpers",
         value=(
@@ -4074,8 +4063,7 @@ async def dispatch_script_triggers_for_event(
 
 @bot.event
 async def on_message(message):
-    # The dedicated bot owns this entire channel, including snippet commands.
-    if support_bridge.delegated_channel(message):
+    if extensions.skip_message(message):
         return
     is_bot_message = message.author.bot
     is_self_message = bot.user and message.author.id == bot.user.id
@@ -4121,9 +4109,8 @@ async def on_message(message):
             await dispatch_script_triggers_for_event(message.guild, event_name="message_all", message=message)
             await dispatch_script_triggers_for_event(message.guild, event_name="reply", message=message)
 
-        if isinstance(message.channel, discord.Thread) and support_bridge.is_support_reply(message, support_bridge.channel_id()):
-            if await support_bridge.relay_reply(message, snippets.get(gid, {})):
-                return
+        if await extensions.before_snippets(message, snippets.get(gid, {})):
+            return
 
         if should_dispatch_prefix_snippets(
             is_bot_message=is_bot_message,

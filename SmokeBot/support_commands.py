@@ -99,9 +99,7 @@ def library_step(action, target=None, setting=None, value=None):
     return step
 
 
-def message_step(parts):
-    action = parts[1].lower()
-    args = parts[2] if len(parts) == 3 else None
+def message_step(action, args=None):
     if action == "config-edit":
         if not args or len(args.split()) < 3:
             raise ValueError("Use a filename, setting and value")

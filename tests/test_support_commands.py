@@ -105,9 +105,15 @@ class SupportCommandsTests(IsolatedAsyncioTestCase):
         self.assertEqual(msg.add_reaction.await_count, 2)
         self.post.assert_not_awaited()
 
-    async def test_logcode_smokebot_script_in_regular_channel(self):
+    def script_host(self):
         with patch("SmokeBot.storage.read_json", side_effect=lambda key, default: default()):
             from SmokeBot import main
+        self.enterContext(patch.dict(os.environ, SUPPORT_GUILD_ID="10"))
+        self.enterContext(patch.object(main, "extensions", main.ScriptExtensions("mbf")))
+        return main
+
+    async def test_logcode_smokebot_script_in_regular_channel(self):
+        main = self.script_host()
         script = Path(main.__file__).parent / "scripts" / "logcode.py"
         entry = dict(code=script.read_text(encoding="utf8"), pattern=r"(?i)^!logcode\s*$", match_type="regex")
         msg = self.log_message()
@@ -178,18 +184,46 @@ class SupportCommandsTests(IsolatedAsyncioTestCase):
         self.assertNotIn("Demo.json", payload["text"])
         self.assertIn(self.link.return_value, payload["text"])
 
-    async def test_smokebot_channel_request_uses_staff_permission_and_message_reference(self):
-        with patch("SmokeBot.storage.read_json", side_effect=lambda key, default: default()):
-            from SmokeBot import main
+    async def test_saved_diagnostic_script_still_works_under_another_name(self):
+        main = self.script_host()
         msg = self.log_message()
-        msg.content = "!logcode song-list"
-        script = Path(main.__file__).parent / "scripts" / "logcode.py"
-        entry = dict(code=script.read_text(encoding="utf8"), pattern=r"(?i)^!logcode(?:\s+.+)?\s*$", match_type="regex")
+        msg.content = "!helpme"
+        entry = {"code": "async def run():\n    await reply(await diagnostic_request())\n__script_async_entry__ = run()"}
+        self.assertTrue(await main.run_script_trigger("saved", entry, guild=msg.guild, message=msg))
+        self.link.assert_awaited_once_with("diagnostic")
+        self.assertIn(self.link.return_value, msg.reply.await_args.args[0])
+
+    async def test_helper_enforces_guild_and_permissions_even_without_the_sample_script(self):
+        main = self.script_host()
+        msg = self.log_message()
+        scope = {"__builtins__": {}}
+        main.extensions.bind_helpers(scope, msg)
         self.thread.permissions_for.return_value = NS(manage_messages=False)
-        self.assertTrue(await main.run_script_trigger("logcode", entry, guild=msg.guild, message=msg))
+        with self.assertRaisesRegex(ValueError, "Manage Messages"):
+            await scope["mbf_request"]("song-list")
+        self.thread.permissions_for.return_value = NS(manage_messages=True)
+        with self.assertRaises(ValueError):
+            await scope["mbf_request"]("config-read", "../secret")
+        with self.assertRaises(TypeError):
+            await scope["mbf_request"]("diagnostic", channel=123)
+        msg.guild.id = 999
+        with self.assertRaisesRegex(ValueError, "disabled"):
+            await scope["mbf_request"]()
+        self.link.assert_not_awaited()
+
+    async def test_smokebot_channel_request_uses_staff_permission_and_message_reference(self):
+        main = self.script_host()
+        msg = self.log_message()
+        msg.content = "!quest song-list"
+        script = Path(main.__file__).parent / "scripts" / "logcode.py"
+        entry = dict(code=script.read_text(encoding="utf8"), pattern=r"(?i)^!quest(?:\s+.+)?\s*$", match_type="regex")
+        self.assertTrue(main.trigger_match_text(entry, msg.content))
+        self.thread.permissions_for.return_value = NS(manage_messages=False)
+        self.assertTrue(await main.run_script_trigger("quest", entry, guild=msg.guild, message=msg))
+        self.assertIn("Manage Messages", msg.reply.await_args.args[0])
         self.link.assert_not_awaited()
         self.thread.permissions_for.return_value = NS(manage_messages=True)
-        self.assertTrue(await main.run_script_trigger("logcode", entry, guild=msg.guild, message=msg))
+        self.assertTrue(await main.run_script_trigger("quest", entry, guild=msg.guild, message=msg))
         self.link.assert_awaited_once_with("song-list", {"action": "song-list"})
         db = self.mod.discord_logs.connect()
         self.addCleanup(db.close)
