@@ -2,6 +2,7 @@ node_modules/
 **/node_modules/**
 SmokeBot/token.txt
 SmokeBot/*.json
+**/discord_logs.sqlite3*
 */__pycache__/*
 docs/assets/tailwind.css
 update_chat_script.py

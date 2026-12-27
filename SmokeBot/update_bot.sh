@@ -13,6 +13,10 @@ SCRIPT_FILES=(
   "auto_update.py"
   "chat_utils.py"
   "support_chat.py"
+  "support_bridge.py"
+  "support_bot.py"
+  "support_commands.py"
+  "discord_logs.py"
 )
 
 cd "$BOT_DIR"

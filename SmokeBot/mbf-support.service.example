@@ -1,0 +1,24 @@
+[Unit]
+Description=MBF Discord support bot
+After=network-online.target
+Wants=network-online.target
+ConditionPathExists=/etc/mbf-support/token
+
+[Service]
+User=mbfsupport
+WorkingDirectory=/home/mbfsupport
+ExecStart=/usr/bin/python3 -B -u /home/mbfsupport/support_bot.py
+EnvironmentFile=/etc/mbf-support/ids
+Environment=SUPPORT_CHAT_BRIDGE_KEY_FILE=/home/mbfsupport/support_chat_bridge_key.txt
+LoadCredential=support-token:/etc/mbf-support/token
+Restart=always
+RestartSec=20
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ReadWritePaths=/home/mbfsupport
+InaccessiblePaths=/home/mbfsupport/token.txt /home/mbfsupport/.smokebot_env
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

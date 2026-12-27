@@ -1,4 +1,4 @@
-"""Keep one set of Discord message IDs for each web message, including edits."""
+"""Relay support replies and keep Discord posts in sync with web message edits."""
 import asyncio
 import re
 import time
@@ -6,6 +6,37 @@ from datetime import datetime, timezone
 from weakref import WeakValueDictionary
 
 _locks = WeakValueDictionary()
+
+
+def is_support_reply(message, parent_id):
+    return bool(parent_id and message.guild and not message.author.bot
+                and not message.webhook_id and getattr(message.channel, "parent_id", None) == parent_id)
+
+
+def reply_payload(message, content):
+    author = message.author
+    parts = [content.strip()] + [str(a.url) for a in message.attachments if a.url]
+    return {
+        "threadId": str(message.channel.id),
+        "messageId": str(message.id),
+        "senderId": str(author.id),
+        "senderName": getattr(author, "nick", None) or author.display_name,
+        "text": "\n".join(filter(None, parts)),
+    }
+
+
+async def deliver_reply(payload, post, *, deleting=False):
+    # The Worker deduplicates by Discord message ID. Serialize rapid replies
+    # because the chat store appends via a read followed by a write.
+    if not deleting and (not payload["text"] or len(payload["text"].encode("utf-16-le")) > 16000):
+        return 400
+    lock = _locks.setdefault(("reply", payload["threadId"]), asyncio.Lock())
+    async with lock:
+        for attempt in range(3):
+            status = await post(payload)
+            if (status < 500 and status != 409) or attempt == 2:
+                return status
+            await asyncio.sleep(0.5 * (2 ** attempt))
 
 
 def validate_sync(payload):

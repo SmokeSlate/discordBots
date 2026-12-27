@@ -147,6 +147,7 @@ All helpers below return an `asyncio.Task` because the runtime wraps them with `
 - `fetch_member_info(user_id)`: return a dict with member metadata, or `None`
 - `set_channel_topic(topic)`: set the current text channel topic
 - `resolve_snippet(text)`: resolve snippet content through the bot's snippet system
+- `await diagnostic_request()` creates the review message for the `logcode` message trigger. Use the code in `SmokeBot/scripts/logcode.py` with the pattern in its header. Each invocation binds one request to the originating Discord channel. Never reuse a review URL. The dedicated support bot handles linked support threads.
 
 ### Moderation helpers
 
@@ -230,3 +231,13 @@ async def main():
 
 __script_async_entry__ = main()
 ```
+
+### Quest library requests
+
+Use `/library` in a linked support thread or the `logcode` message trigger in an allowed server channel. The new requests require Manage Messages. The existing `!logcode` still requests a diagnostic. To accept arguments, use the pattern in the header of `SmokeBot/scripts/logcode.py`. Existing exact-match patterns continue to accept only the original command.
+
+Examples include `!logcode song-list`, `!logcode song-info 123ab (Demo)`, `!logcode config-read Demo.json`, `!logcode config-edit Demo.json Show Trail false`, `!logcode song-add 123ab` and `!logcode playlist-add 123`. Use the slash command to see every action. Never paste file contents, credentials or shell commands into a request.
+
+SmokeBot and the dedicated support process must share the same private directory for `discord_logs.sqlite3`. SmokeBot needs permission to send messages and attach files in the originating channel or thread. New library links last seven days. The player reviews the destination and result before SmokeBot posts a plain text attachment there. A pending delivery after a timeout stays claimed to avoid duplicate posts. Check the channel before requesting a replacement. No result text is stored in SQLite.
+
+The sample service expects SUPPORT_BOT_ID, SUPPORT_GUILD_ID, SUPPORT_CHAT_CHANNEL_ID and LEGACY_BOT_ID in /etc/mbf-support/ids. Set its user and working directory to match the bot installation. Keep local IDs and credentials out of Git.
