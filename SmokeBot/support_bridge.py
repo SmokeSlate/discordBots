@@ -40,7 +40,30 @@ def activate(application_id, legacy_id):
                            "since": int(time.time() * 1000)})
 
 
+def configured_ids(key):
+    return {int(value.strip()) for value in os.getenv(key, "").split(",") if value.strip().isdecimal()}
+
+
+def command_channel(channel):
+    """Discord-only requests. Never route web support through this branch."""
+    if isinstance(channel, discord.Thread):
+        parent = channel.parent_id
+        if parent in (None, channel_id()):
+            return False
+        if parent in configured_ids("SUPPORT_TICKET_CHANNEL_IDS"):
+            return channel.is_private() and channel.me is not None
+        return parent in configured_ids("SUPPORT_COMMAND_CHANNEL_IDS")
+    return (isinstance(channel, (discord.TextChannel, discord.VoiceChannel))
+            and channel.id != channel_id() and channel.id in configured_ids("SUPPORT_COMMAND_CHANNEL_IDS")
+            and channel.id not in configured_ids("SUPPORT_TICKET_CHANNEL_IDS"))
+
+
 def delegated_channel(message):
+    if (message.guild and str(message.guild.id) == os.getenv("SUPPORT_GUILD_ID")
+            and re.match(r"^!logcode(?:\s|$)", (message.content or "").strip(), re.I)
+            and (configured_ids("SUPPORT_COMMAND_CHANNEL_IDS") or configured_ids("SUPPORT_TICKET_CHANNEL_IDS"))):
+        # Once cut over, a saved trigger must never bypass the new channel allowlist.
+        return bool(owner())
     parent = channel_id()
     return bool(parent and (message.channel.id == parent or
                             getattr(message.channel, "parent_id", None) == parent) and owner())

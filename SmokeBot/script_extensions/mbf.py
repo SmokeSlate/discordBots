@@ -33,13 +33,13 @@ async def mbf_request(message, action="diagnostic", args=None):
     if not message.guild or str(message.guild.id) != os.getenv("SUPPORT_GUILD_ID"):
         raise ValueError("Requests are disabled in this server")
     if action == "diagnostic" and args is None:
-        return await commands.request_text(action, message.channel, support=False, source=message.id)
+        return await commands.request_text(action, message.channel, support=False, source=message.id, dedicated=False)
     if not message.channel.permissions_for(message.author).manage_messages:
         raise ValueError("Requires Manage Messages")
     if not hasattr(commands, "library_request"):
         raise ValueError("This support service only accepts diagnostics")
     step = commands.message_step(action, args)
-    return await commands.library_request(step, message.channel, support=False, source=message.id)
+    return await commands.library_request(step, message.channel, support=False, source=message.id, dedicated=False)
 
 
 # Previously saved diagnostic scripts call diagnostic_request() with no arguments.

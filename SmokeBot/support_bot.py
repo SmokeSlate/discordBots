@@ -11,10 +11,11 @@ import discord
 from aiohttp import ClientError, ClientSession, WSMsgType, web
 
 if __package__:
-    from . import support_bridge as bridge
+    from . import discord_logs, support_bridge as bridge
     from .storage import read_json
     from .support_commands import SupportCommands, LOG_CODE, request_text, library_request, message_step
 else:
+    import discord_logs
     import support_bridge as bridge
     from storage import read_json
     from support_commands import SupportCommands, LOG_CODE, request_text, library_request, message_step
@@ -74,9 +75,16 @@ class SupportBot(discord.Client):
             self.registered = True
 
     async def on_message(self, message):
-        if not self.active or not isinstance(message.channel, discord.Thread):
+        if not self.active or not message.guild or message.guild.id != self.guild_id:
             return
-        if message.guild.id != self.guild_id or message.channel.parent_id != bridge.channel_id():
+        if bridge.command_channel(message.channel):
+            if (not message.author.bot and not message.webhook_id
+                    and re.match(r"^!logcode(?:\s|$)", message.content.strip(), re.I)):
+                await self.discord_logcode(message)
+            return
+        if not isinstance(message.channel, discord.Thread):
+            return
+        if message.channel.parent_id != bridge.channel_id():
             return
         if message.author.id == self.user.id and self.support.player_post(message):
             code = LOG_CODE.search(message.content.partition("\n")[2])
@@ -92,6 +100,19 @@ class SupportBot(discord.Client):
             return
         await self.relay_staff_message(message)
 
+    async def discord_logcode(self, message):
+        channel = message.channel
+        parts = message.content.strip().split(maxsplit=2)
+        try:
+            if (not channel.permissions_for(message.author).manage_messages
+                    or not await self.support.can_deliver(channel, len(parts) > 1)):
+                raise ValueError("Check support permissions")
+            step = message_step(parts[1].lower(), parts[2] if len(parts) == 3 else None) if len(parts) > 1 else None
+            await self.support.discord_request(channel, "diagnostic", step, message.id)
+        except (ClientError, OSError, asyncio.TimeoutError, ValueError, discord.HTTPException):
+            with suppress(discord.HTTPException):
+                await message.add_reaction("⚠️")
+
     async def relay_staff_message(self, message, *, editing=False):
         raw = (message.content or "").strip()
         parts = raw.split(maxsplit=2)
@@ -101,6 +122,8 @@ class SupportBot(discord.Client):
             try:
                 if not await self.conversation_for(message.channel):
                     raise ValueError("Unlinked support thread")
+                if not self.support.can_post(message.channel, len(parts) > 1):
+                    raise ValueError("Check support permissions")
                 if len(parts) > 1:
                     if not message.channel.permissions_for(message.author).manage_messages:
                         raise ValueError("Requires Manage Messages")
@@ -278,6 +301,7 @@ async def run():
         raise ValueError("Empty support bot credential")
     client = SupportBot(int(os.environ["SUPPORT_GUILD_ID"]), int(os.environ["LEGACY_BOT_ID"]))
     app = web.Application(client_max_size=128 * 1024)
+    discord_logs.register(app, client, dedicated=True)
     app.router.add_get("/healthz", client.health)
     app.router.add_post("/api/support-chat/messages", client.relay)
     app.router.add_put("/api/support-chat/messages", client.relay)

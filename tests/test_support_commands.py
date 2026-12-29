@@ -26,7 +26,10 @@ class SupportCommandsTests(IsolatedAsyncioTestCase):
         self.post = self.enterContext(patch.object(self.mod.bridge, "_post_support_reply", AsyncMock(return_value=201)))
         self.commands = self.bot.support
         self.thread = Mock(spec=self.mod.discord.Thread, id=456, parent_id=123, owner_id=11, send=AsyncMock())
-        self.thread.guild = NS(id=10, name="SmokeServer")
+        self.thread.send.return_value = NS(id=876)
+        self.thread.guild = NS(id=10, name="SmokeServer", me=NS(id=22))
+        self.thread.locked = self.thread.archived = False
+        self.thread.permissions_for.return_value = self.mod.discord.Permissions.all()
         self.thread.name = "help"
         self.interaction = NS(id=988, channel=self.thread, guild_id=10, user=NS(id=33,display_name="Nick",bot=False),
                               response=NS(defer=AsyncMock(),send_message=AsyncMock()),edit_original_response=AsyncMock())
@@ -172,11 +175,11 @@ class SupportCommandsTests(IsolatedAsyncioTestCase):
     async def test_logcode_argument_requires_staff_and_is_not_relayed_as_chat_text(self):
         message = self.log_message()
         message.content = "!logcode config-edit Demo.json Show Trail false"
-        self.thread.permissions_for.return_value = NS(manage_messages=False)
+        self.thread.permissions_for.return_value = self.mod.discord.Permissions.none()
         await self.bot.on_message(message)
         self.link.assert_not_awaited()
         self.post.assert_not_awaited()
-        self.thread.permissions_for.return_value = NS(manage_messages=True)
+        self.thread.permissions_for.return_value = self.mod.discord.Permissions.all()
         await self.bot.on_message(message)
         self.link.assert_awaited_once_with("config-edit", {"action": "config-edit", "id": "Demo.json",
                                                           "key": "Show Trail", "value": False})
@@ -251,7 +254,7 @@ class SupportCommandsTests(IsolatedAsyncioTestCase):
     async def test_game_unmod_from_support_thread_and_versions_from_extension(self):
         msg = self.log_message()
         msg.content = "!logcode game-unmod"
-        self.thread.permissions_for.return_value = NS(manage_messages=True)
+        self.thread.permissions_for.return_value = self.mod.discord.Permissions.all()
         await self.bot.on_message(msg)
         self.link.assert_awaited_once_with("game-unmod", {"action": "game-unmod"})
         self.assertIn("unmod Beat Saber", self.post.await_args.args[0]["text"])
@@ -266,3 +269,146 @@ class SupportCommandsTests(IsolatedAsyncioTestCase):
         self.addCleanup(db.close)
         rows = db.execute("SELECT channel,action FROM requests JOIN library_requests USING(token)").fetchall()
         self.assertEqual({tuple(row) for row in rows}, {(456,"game-unmod"), (456,"game-versions")})
+
+    def direct_channel(self, kind="TextChannel"):
+        self.enterContext(patch.dict(os.environ, SUPPORT_COMMAND_CHANNEL_IDS="789,790",
+                                     SUPPORT_TICKET_CHANNEL_IDS="791", SUPPORT_GUILD_ID="10"))
+        channel = Mock(spec=getattr(self.mod.discord, kind), id=789, guild=self.thread.guild, send=AsyncMock())
+        channel.send.return_value = NS(id=999)
+        channel.name = "modding-help"
+        channel.permissions_for.return_value = self.mod.discord.Permissions.all()
+        self.interaction.channel = channel
+        self.interaction.permissions = NS(manage_messages=True)
+        return channel
+
+    async def invoke_args(self, name, *args):
+        cmd = self.commands.tree.get_command(name, guild=self.commands.guild)
+        self.interaction.command = cmd
+        await cmd.callback(cmd.binding, self.interaction, *args)
+
+    async def test_native_command_options_and_validation(self):
+        self.interaction.permissions = NS(manage_messages=True)
+        cases = [
+            ("versions", (), "game-versions"), ("unmod", (), "game-unmod"),
+            ("switch-version", ("1.40.8",), "game-switch"),
+            ("config", ("edit", "Demo.json", "Show Trail", "false"), "config-edit"),
+            ("songs", ("add", "ab1"), "song-add"), ("playlists", ("read", "Demo.bplist"), "playlist-read"),
+        ]
+        for index, (name, args, action) in enumerate(cases):
+            self.link.return_value = self.mod.discord_logs.PREFIX + str(index)*32
+            await self.invoke_args(name, *args)
+            self.assertEqual(self.link.await_args.args[0], action)
+            self.assertIn(self.link.return_value, self.post.await_args.args[0]["text"])
+        self.link.reset_mock()
+        for name, args in [("songs", ("add", "bad-id")), ("playlists", ("add", "abc")),
+                           ("config", ("read", "../private.json")), ("switch-version", ("bad",))]:
+            await self.invoke_args(name, *args)
+        self.interaction.permissions.manage_messages = False
+        for name, args, _ in cases:
+            await self.invoke_args(name, *args)
+        self.link.assert_not_awaited()
+
+    async def test_discord_only_requests_and_results_use_mbf_tools(self):
+        from aiohttp import web
+        from aiohttp.test_utils import TestClient, TestServer
+        logs = self.mod.discord_logs
+        channel = self.direct_channel()
+        await self.invoke_args("songs", "list")
+        channel.send.assert_awaited_once()
+        text = channel.send.await_args.args[0]
+        self.assertIn(self.link.return_value, text)
+        self.assertIn("Anyone", text)
+        self.assertEqual(channel.send.await_args.kwargs["allowed_mentions"].to_dict()["parse"], [])
+        self.post.assert_not_awaited()
+        self.bot.conversation_for.assert_not_awaited()
+        self.bot.is_ready = Mock(return_value=True)
+        self.bot.get_channel = Mock(return_value=channel)
+        legacy = Mock()
+        gateway, dedicated = web.Application(), web.Application()
+        logs.register(gateway, legacy)
+        logs.register(dedicated, self.bot, dedicated=True)
+        async with TestClient(TestServer(gateway)) as public, TestClient(TestServer(dedicated)) as local:
+            path = "/api/discord-logs/" + "a"*32
+            with patch.object(logs, "LOCAL", str(local.make_url("/api/discord-logs/"))):
+                receipt = await (await public.get(path)).json()
+                self.assertEqual(receipt["destination"], "SmokeServer / #modding-help")
+                self.assertEqual(receipt["action"], "song-list")
+                body = {"result":"example", "attempt":"11111111-1111-1111-1111-111111111111"}
+                with patch.dict(os.environ, SUPPORT_COMMAND_CHANNEL_IDS=""):
+                    self.assertEqual((await public.post(path, json=body)).status, 403)
+                self.assertEqual((await public.post(path, json=body, headers={"Origin":"x"})).status, 400)
+                channel.send.assert_awaited_once()
+                for _ in range(2):
+                    self.assertEqual((await public.post(path, json=body)).status, 204)
+                self.assertEqual(channel.send.await_count, 2)
+                self.assertEqual(channel.send.await_args.kwargs["reference"].message_id, 999)
+                self.assertEqual(channel.send.await_args.kwargs["file"].fp.read(), b"example")
+                legacy.get_channel.assert_not_called()
+
+    async def test_tickets_are_private_and_invite_only(self):
+        parent = self.direct_channel()
+        parent.id = 791
+        await self.invoke("diagnostic")
+        self.thread.parent_id = parent.id
+        self.thread.parent = parent
+        self.interaction.channel = self.thread
+        self.thread.is_private.return_value = False
+        await self.invoke("diagnostic")
+        self.thread.is_private.return_value = True
+        self.thread.me = None
+        await self.invoke("diagnostic")
+        self.link.assert_not_awaited()
+        self.thread.me = self.thread.guild.me
+        await self.invoke("diagnostic")
+        self.thread.send.assert_awaited_once()
+        self.assertTrue(await self.commands.can_deliver(self.thread, False))
+        self.thread.me = None
+        self.assertFalse(await self.commands.can_deliver(self.thread, False))
+        self.post.assert_not_awaited()
+
+    async def test_voice_chat_permission_failures_and_explicit_log_lookup(self):
+        channel = self.direct_channel("VoiceChannel")
+        self.interaction.permissions.manage_messages = False
+        await self.invoke("diagnostic")
+        self.interaction.permissions.manage_messages = True
+        self.interaction.guild_id = 999
+        await self.invoke("diagnostic")
+        self.interaction.guild_id = 10
+        channel.permissions_for.return_value.attach_files = False
+        await self.invoke("unmod")
+        self.link.assert_not_awaited()
+        await self.invoke("diagnostic")
+        channel.send.assert_awaited_once()
+        self.commands.from_log = AsyncMock(return_value="Up to date")
+        await self.invoke("app-version")
+        await self.invoke_args("app-version", "../xx")
+        self.commands.from_log.assert_not_awaited()
+        await self.invoke_args("app-version", "abc12")
+        self.commands.from_log.assert_awaited_once_with("abc12")
+        channel.send.assert_awaited_once()
+        self.post.assert_not_awaited()
+
+    async def test_only_explicit_commands_in_help_channels_no_duplicate_script(self):
+        channel = self.direct_channel()
+        message = self.log_message()
+        message.channel = channel
+        message.content = "ordinary message"
+        self.assertFalse(self.mod.bridge.delegated_channel(message))
+        await self.bot.on_message(message)
+        message.content = "!logcode game-versions"
+        self.assertTrue(self.mod.bridge.delegated_channel(message))
+        channel.id = 999
+        self.assertTrue(self.mod.bridge.delegated_channel(message))
+        await self.bot.on_message(message)
+        channel.id = 789
+        message.webhook_id = 99
+        await self.bot.on_message(message)
+        message.webhook_id = None
+        message.author.bot = True
+        await self.bot.on_message(message)
+        self.link.assert_not_awaited()
+        message.author.bot = False
+        await self.bot.on_message(message)
+        self.link.assert_awaited_once_with("game-versions", {"action":"game-versions"})
+        self.assertEqual(channel.send.await_args.kwargs["reference"].message_id, message.id)
+        self.post.assert_not_awaited()
