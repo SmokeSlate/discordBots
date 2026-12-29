@@ -72,12 +72,15 @@ async def get_json(url, limit):
             return item if isinstance(item, dict) else {}
 
 
-LIBRARY = ("song-list", "playlist-list", "config-list", "config-read", "config-edit",
+LIBRARY = ("game-versions", "game-switch", "game-unmod", "song-list", "playlist-list", "config-list", "config-read", "config-edit",
            "song-info", "playlist-read", "song-add", "playlist-add", "song-remove", "playlist-remove")
 
 
 def library_step(action, target=None, setting=None, value=None):
-    if action not in LIBRARY or bool(target) == action.endswith("-list"):
+    no_target = action.endswith("-list") or action in ("game-versions", "game-unmod")
+    if action == "game-switch" and not re.fullmatch(r"[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}(?:_[0-9]{1,15})?", target or ""):
+        raise ValueError("Use a version like 1.40.8 or an exact build like 1.40.8_7379")
+    if action not in LIBRARY or bool(target) == no_target:
         raise ValueError("Check the target")
     step = {"action": action}
     if target:
@@ -132,6 +135,12 @@ async def library_request(step, channel, *, support=True, source=None):
         discord_logs.bind(url, channel, support=support, source=source, action=step["action"])
     except sqlite3.Error as exc:
         raise ValueError("Cannot register request") from exc
+    if step["action"] in ("game-unmod", "game-switch"):
+        change = "unmod Beat Saber" if step["action"] == "game-unmod" else "switch modded Beat Saber to " + step["id"]
+        return (f"Support suggests you **{change}**. [Review in MBF Tools]({url}) on Quest. "
+                "Changing a modded install requires uninstalling and reinstalling from the Meta Store. "
+                "The app backs up shared saves. Private data and music packs can be lost. "
+                "You choose whether to proceed and whether to share the result.")
     return (f"Support requested **{step['action']}**. [Review in MBF Tools]({url}) on Quest. "
             "Check the destination before sharing. You can decline or keep the result on your headset.")
 
@@ -160,7 +169,7 @@ class SupportCommands:
         self.refresh_at = 0
         for name, (_, description, _) in REQUESTS.items():
             self.tree.command(name=name, description=description, guild=self.guild)(self.run)
-        self.tree.command(name="library", description="Request a Beat Saber file check or change",
+        self.tree.command(name="library", description="Check versions or request Beat Saber installation and file changes",
                           guild=self.guild)(self.library)
         self.tree.command(name="app-version", description="Check the player's reported MBF Tools version",
                           guild=self.guild)(self.run)
@@ -226,7 +235,7 @@ class SupportCommands:
         return ("Studio chat detected. " if studio else "") + "App version unknown."
 
     @app_commands.choices(action=[app_commands.Choice(name=s, value=s) for s in LIBRARY])
-    @app_commands.describe(target="Exact filename, song folder or BeatSaver ID. Omit for lists.",
+    @app_commands.describe(target="Version, filename, song folder or BeatSaver ID. Omit for lists and unmod.",
                            setting="Existing config setting", value="true, false or integer between -10000 and 10000")
     async def library(self, interaction: discord.Interaction, action: str, target: str = None,
                       setting: str = None, value: str = None):

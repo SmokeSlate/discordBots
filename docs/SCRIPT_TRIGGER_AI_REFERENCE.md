@@ -267,3 +267,13 @@ Examples include `!logcode song-list`, `!logcode song-info 123ab (Demo)`, `!logc
 SmokeBot and the dedicated support process must share the same private directory for `discord_logs.sqlite3`. SmokeBot needs permission to send messages and attach files in the originating channel or thread. New library links last seven days. The player reviews the destination and result before SmokeBot posts a plain text attachment there. A pending delivery after a timeout stays claimed to avoid duplicate posts. Check the channel before requesting a replacement. No result text is stored in SQLite.
 
 The sample service expects SUPPORT_BOT_ID, SUPPORT_GUILD_ID, SUPPORT_CHAT_CHANNEL_ID and LEGACY_BOT_ID in /etc/mbf-support/ids. Set its user and working directory to match the bot installation. Keep local IDs and credentials out of Git.
+
+### Beat Saber installation requests
+
+The same Manage Messages permission applies to installation requests in `/library`, linked support threads and the optional SmokeBot extension.
+
+- `!logcode game-versions` asks for the installed build and available versions.
+- `!logcode game-switch 1.40.8` requests a supported version. Use a full build like `1.40.8_7379` to resolve ambiguity.
+- `!logcode game-unmod` asks the player to return to the official game.
+
+The player must confirm removal and reinstall the official game from the Meta Store. Setup for a different modded build requires another confirmation and a supported installation path. The player can check the same link again after reinstalling and choose when to send one reviewed status update.

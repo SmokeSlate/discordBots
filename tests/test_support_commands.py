@@ -229,3 +229,40 @@ class SupportCommandsTests(IsolatedAsyncioTestCase):
         self.addCleanup(db.close)
         row = db.execute("SELECT * FROM requests JOIN library_requests USING(token)").fetchone()
         self.assertEqual((row["source"], row["channel"], row["action"]), (89,456,"song-list"))
+
+    async def test_installation_commands_require_moderation_and_bind_the_requested_build(self):
+        cmd = self.commands.tree.get_command("library", guild=self.commands.guild)
+        self.interaction.command = cmd
+        self.interaction.permissions = NS(manage_messages=False)
+        await cmd.callback(cmd.binding, self.interaction, "game-unmod")
+        self.interaction.permissions.manage_messages = True
+        for action, target in [("game-unmod", "other"), ("game-versions", "other"), ("game-switch", None),
+                               ("game-switch", "https://example.org"), ("game-switch", "1.40.8;id")]:
+            await cmd.callback(cmd.binding, self.interaction, action, target)
+        self.link.assert_not_awaited()
+        await cmd.callback(cmd.binding, self.interaction, "game-switch", "1.40.8_7379")
+        self.link.assert_awaited_once_with("game-switch", {"action": "game-switch", "id": "1.40.8_7379"})
+        text = self.post.await_args.args[0]["text"]
+        self.assertIn("1.40.8_7379", text)
+        self.assertIn("Meta Store", text)
+        self.assertIn("lost", text)
+        self.assertIn(self.link.return_value, text)
+
+    async def test_game_unmod_from_support_thread_and_versions_from_extension(self):
+        msg = self.log_message()
+        msg.content = "!logcode game-unmod"
+        self.thread.permissions_for.return_value = NS(manage_messages=True)
+        await self.bot.on_message(msg)
+        self.link.assert_awaited_once_with("game-unmod", {"action": "game-unmod"})
+        self.assertIn("unmod Beat Saber", self.post.await_args.args[0]["text"])
+        self.assertEqual(self.mod.message_step("game-switch", "1.40.8"), {"action":"game-switch","id":"1.40.8"})
+        main = self.script_host()
+        scope = {"__builtins__": {}}
+        main.extensions.bind_helpers(scope, msg)
+        self.link.return_value = "https://staff.mbf.tools/plan/" + "b"*32
+        await scope["mbf_request"]("game-versions")
+        self.link.assert_awaited_with("game-versions", {"action": "game-versions"})
+        db = self.mod.discord_logs.connect()
+        self.addCleanup(db.close)
+        rows = db.execute("SELECT channel,action FROM requests JOIN library_requests USING(token)").fetchall()
+        self.assertEqual({tuple(row) for row in rows}, {(456,"game-unmod"), (456,"game-versions")})
