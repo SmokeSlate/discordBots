@@ -120,6 +120,10 @@ def message_step(action, args=None):
     return library_step(action, args)
 
 
+class UnsupportedRequest(ValueError):
+    """A newer command reached an older staff service."""
+
+
 async def plan_link(action, step=None):
     key = bridge._support_chat_bridge_key()
     if not key:
@@ -129,6 +133,8 @@ async def plan_link(action, step=None):
     async with ClientSession(timeout=ClientTimeout(total=8)) as session:
         async with session.post(STAFF + "/api/discord/plan", allow_redirects=False, json=step,
                                 headers={"Authorization": "Bearer " + auth, "X-Support-Action": action}) as r:
+            if step and r.status == 400 and (await r.json()).get("error") == "Unknown request.":
+                raise UnsupportedRequest(action)
             if r.status != 201:
                 raise ValueError("Plan service unavailable")
             code = (await r.json()).get("code")
@@ -365,6 +371,8 @@ class SupportCommands:
             else:
                 await self.discord_request(channel, name, step, requester=interaction.user)
                 result = "Request posted here. The player decides what to share."
+        except UnsupportedRequest:
+            result = "This action needs the next staff service and MBF Tools updates. No request was sent."
         except (ClientError, OSError, discord.HTTPException, asyncio.TimeoutError, ValueError) as exc:
             log.warning("Support command failed (%s)", type(exc).__name__)
             result = "Couldn't complete the command. Check the channel before retrying."

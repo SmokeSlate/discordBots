@@ -22,6 +22,7 @@ class SupportCommandsTests(IsolatedAsyncioTestCase):
         self.bot.delivered = Mock()
         self.bot.conversation_for = AsyncMock(return_value="abc123")
         self.enterContext(patch.object(self.mod.bridge, "owner", return_value={"id": 22}))
+        self.real_plan_link = self.mod.plan_link
         self.link = self.enterContext(patch.object(self.mod, "plan_link", AsyncMock(return_value="https://staff.mbf.tools/plan/"+"a"*32)))
         self.post = self.enterContext(patch.object(self.mod.bridge, "_post_support_reply", AsyncMock(return_value=201)))
         self.commands = self.bot.support
@@ -411,4 +412,21 @@ class SupportCommandsTests(IsolatedAsyncioTestCase):
         await self.bot.on_message(message)
         self.link.assert_awaited_once_with("game-versions", {"action":"game-versions"})
         self.assertEqual(channel.send.await_args.kwargs["reference"].message_id, message.id)
+        self.post.assert_not_awaited()
+
+    async def test_older_staff_service_returns_private_explanation(self):
+        from unittest.mock import MagicMock
+        channel = self.direct_channel()
+        response = NS(status=400, json=AsyncMock(return_value={"error":"Unknown request."}))
+        session = MagicMock()
+        session.post.return_value.__aenter__.return_value = response
+        api = MagicMock()
+        api.return_value.__aenter__.return_value = session
+        self.link.side_effect = self.real_plan_link
+        with patch.object(self.mod, "ClientSession", api), patch.object(
+                self.mod.bridge, "_support_chat_bridge_key", return_value="synthetic"):
+            await self.invoke("versions")
+        self.assertIn("No request was sent", self.interaction.edit_original_response.await_args.kwargs["content"])
+        self.assertTrue(self.interaction.response.defer.await_args.kwargs["ephemeral"])
+        channel.send.assert_not_awaited()
         self.post.assert_not_awaited()
