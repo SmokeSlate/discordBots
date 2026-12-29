@@ -12,7 +12,13 @@ SCRIPT_FILES=(
   "storage.py"
   "auto_update.py"
   "chat_utils.py"
+  "script_extensions/__init__.py"
+  "script_extensions/mbf.py"
   "support_chat.py"
+  "support_bridge.py"
+  "support_bot.py"
+  "support_commands.py"
+  "discord_logs.py"
 )
 
 cd "$BOT_DIR"
@@ -36,6 +42,7 @@ if [[ "$DID_KILL" != "1" ]]; then
 fi
 
 echo "Updating bot files..."
+mkdir -p "$BOT_DIR/script_extensions"
 for file in "${SCRIPT_FILES[@]}"; do
   curl -fsSL -o "$BOT_DIR/$file" "$RAW_BASE/$file"
 done

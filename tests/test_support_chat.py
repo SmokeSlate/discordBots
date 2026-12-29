@@ -2,9 +2,48 @@ from copy import deepcopy
 from datetime import datetime, timezone
 from types import SimpleNamespace
 from unittest import IsolatedAsyncioTestCase
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
-from SmokeBot.support_chat import sync_message, validate_sync
+from SmokeBot.support_chat import deliver_reply, is_support_reply, reply_payload, sync_message, validate_sync
+
+
+class SupportReplyTests(IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.msg = SimpleNamespace(
+            id=44, channel=SimpleNamespace(id=77, parent_id=88), guild=True, webhook_id=None,
+            author=SimpleNamespace(id=5, nick="Server Nick", display_name="Profile", bot=False),
+            attachments=[SimpleNamespace(url="https://example.test/photo")],
+        )
+
+    def test_only_human_support_thread_messages(self):
+        self.assertTrue(is_support_reply(self.msg, 88))
+        self.assertFalse(is_support_reply(self.msg, 77))
+        self.assertFalse(is_support_reply(self.msg, None))
+        self.msg.author.bot = True
+        self.assertFalse(is_support_reply(self.msg, 88))
+        self.msg.author.bot = False
+        self.msg.webhook_id = 3
+        self.assertFalse(is_support_reply(self.msg, 88))
+
+    def test_thread_id_nickname_and_attachments(self):
+        self.assertEqual(reply_payload(self.msg, "Try this\nNext"), {
+            "threadId": "77", "messageId": "44", "senderId": "5", "senderName": "Server Nick",
+            "text": "Try this\nNext\nhttps://example.test/photo",
+        })
+        self.msg.author.nick = None
+        self.assertEqual(reply_payload(self.msg, "")["senderName"], "Profile")
+        self.assertEqual(reply_payload(self.msg, "")["text"], "https://example.test/photo")
+
+    async def test_retries_same_id_only_on_transient_failure(self):
+        post = AsyncMock(side_effect=[503, 200, 404])
+        body = reply_payload(self.msg, "Rendered snippet")
+        with patch("SmokeBot.support_chat.asyncio.sleep", new_callable=AsyncMock):
+            self.assertEqual(await deliver_reply(body, post), 200)
+            self.assertEqual(await deliver_reply(body, post), 404)
+        self.assertEqual(post.await_count, 3)
+        self.assertEqual(post.await_args_list[0], post.await_args_list[1])
+        self.assertEqual(await deliver_reply({**body, "text": "🎵" * 4001}, post), 400)
+        self.assertEqual(post.await_count, 3)
 
 
 class SupportChatTests(IsolatedAsyncioTestCase):

@@ -10,7 +10,6 @@
 import asyncio
 import base64
 import builtins
-import hmac
 import json
 import logging
 import os
@@ -30,15 +29,15 @@ from discord import app_commands
 from discord.ext import commands
 
 try:
+    from .script_extensions import ScriptExtensions
     from .auto_update import apply_git_update, get_git_update_status
     from .storage import migrate_legacy_json_files, read_json, write_json
     from .chat_utils import get_or_create_message_thread, resolve_archive_duration
-    from .support_chat import sync_message, validate_sync
 except ImportError:
+    from script_extensions import ScriptExtensions
     from auto_update import apply_git_update, get_git_update_status
     from storage import migrate_legacy_json_files, read_json, write_json
     from chat_utils import get_or_create_message_thread, resolve_archive_duration
-    from support_chat import sync_message, validate_sync
 
 # =====================================================
 # Token Loader
@@ -63,6 +62,7 @@ intents.reactions = True
 
 bot = commands.Bot(command_prefix='!', intents=intents)
 logger = logging.getLogger("smokebot")
+extensions = ScriptExtensions(os.getenv("SMOKEBOT_SCRIPT_EXTENSIONS", ""))
 script_api_runner: Optional[web.AppRunner] = None
 script_api_sites: List[web.BaseSite] = []
 script_api_lock = asyncio.Lock()
@@ -549,6 +549,7 @@ async def dispatch_snippet(
     args: List[str],
     *,
     delete_trigger: bool = False,
+    rendered: Optional[str] = None,
 ) -> bool:
     if delete_trigger:
         try:
@@ -556,7 +557,7 @@ async def dispatch_snippet(
         except discord.Forbidden:
             pass
 
-    content = await render_snippet_content(message, entry, args)
+    content = rendered if rendered is not None else await render_snippet_content(message, entry, args)
 
     reference = build_reply_reference(message)
     mention_author = reference is not None
@@ -1015,198 +1016,6 @@ def _script_api_response(request: web.Request, payload: Any, status: int = 200) 
     return web.json_response(payload, status=status, headers=_script_api_response_headers(request))
 
 
-def _support_chat_bridge_key() -> str:
-    configured = os.getenv("SUPPORT_CHAT_BRIDGE_KEY", "").strip()
-    if configured:
-        return configured
-    key_path = os.getenv(
-        "SUPPORT_CHAT_BRIDGE_KEY_FILE",
-        "/home/netherslayer87/support_chat_bridge_key.txt",
-    ).strip()
-    if not key_path:
-        return ""
-    try:
-        with open(key_path, "r", encoding="utf-8") as key_file:
-            return key_file.read().strip()
-    except OSError:
-        return ""
-
-
-def _support_chat_channel_id() -> Optional[int]:
-    raw = os.getenv("SUPPORT_CHAT_CHANNEL_ID", "").strip()
-    try:
-        return int(raw) if raw else None
-    except ValueError:
-        return None
-
-
-def _support_chat_authorized(request: web.Request) -> bool:
-    configured = _support_chat_bridge_key()
-    authorization = request.headers.get("Authorization", "").strip()
-    provided = authorization[7:].strip() if authorization.lower().startswith("bearer ") else ""
-    return bool(configured and provided and hmac.compare_digest(provided, configured))
-
-
-def _revision_authorized(request: web.Request) -> bool:
-    # The visitor gateway cannot create threads or choose Discord IDs.
-    secret = _support_chat_bridge_key()
-    if not secret:
-        return False
-    derived = hmac.digest(secret.encode(), b"bss-visitor-revisions-v1", "sha256").hex()
-    return hmac.compare_digest(request.headers.get("Authorization", ""), "Bearer " + derived)
-
-
-async def _find_support_thread(parent_id: int, conversation_id: str) -> Optional[int]:
-    key = "support-thread-" + conversation_id
-    known = read_json(key, dict).get("id")
-    if known:
-        return known
-    # Older threads predate the lookup table. Verify the bot-authored starter
-    # instead of relying on the (editable) thread name alone.
-    parent = bot.get_channel(parent_id) or await bot.fetch_channel(parent_id)
-    if not isinstance(parent, discord.TextChannel):
-        return None
-
-    async def matches(thread):
-        if thread.owner_id != bot.user.id or not thread.name.endswith("-" + conversation_id[-8:]):
-            return False
-        try:
-            starter = await parent.fetch_message(thread.id)
-        except discord.NotFound:
-            return False
-        return (starter.author.id == bot.user.id and
-                f"Chat ID: `{conversation_id}`" in starter.content.splitlines())
-
-    for thread in parent.threads:
-        if await matches(thread):
-            write_json(key, {"id": thread.id})
-            return thread.id
-    async for thread in parent.archived_threads(limit=100):
-        if await matches(thread):
-            write_json(key, {"id": thread.id})
-            return thread.id
-    return None
-
-
-async def support_chat_relay_message(request: web.Request) -> web.Response:
-    visitor_update = request.method == "PUT" and _revision_authorized(request)
-    if not visitor_update and not _support_chat_authorized(request):
-        return web.json_response({"error": "Unauthorized"}, status=401)
-    if not bot.is_ready():
-        return web.json_response({"error": "SmokeBot is not ready"}, status=503)
-
-    try:
-        payload = await request.json()
-    except (json.JSONDecodeError, ValueError):
-        return web.json_response({"error": "Invalid JSON"}, status=400)
-
-    if not isinstance(payload, dict):
-        return web.json_response({"error": "JSON object required"}, status=400)
-    configured_channel_id = _support_chat_channel_id()
-    thread_id = str(payload.get("threadId") or "").strip()
-    content = str(payload.get("content") or "").strip()
-    starter_content = str(payload.get("starterContent") or "").strip()
-    thread_name = str(payload.get("threadName") or "").strip()
-
-    if len(content) > 2000 or len(starter_content) > 2000:
-        return web.json_response({"error": "Discord messages cannot exceed 2000 characters"}, status=400)
-
-    if request.method == "PUT":
-        if not configured_channel_id:
-            return web.json_response({"error": "Support channel is not configured"}, status=503)
-        try:
-            validate_sync(payload)
-        except ValueError as exc:
-            return web.json_response({"error": str(exc)}, status=400)
-        if visitor_update:
-            conversation_id = payload.get("conversationId")
-            if (thread_id or not isinstance(conversation_id, str)
-                    or not re.fullmatch(r"[A-Za-z0-9-]{6,36}", conversation_id)
-                    or not payload.get("originalChunks")
-                    or not payload["originalChunks"][0].startswith("**User · ")
-                    or not payload["chunks"][0].startswith(
-                        "[DELETE] **User · " if payload.get("deleted") else "**User · "
-                    )):
-                return web.json_response({"error": "A web conversation is required"}, status=400)
-            thread_id = await _find_support_thread(configured_channel_id, conversation_id)
-        if not thread_id:
-            return web.json_response({"error": "Support thread not found"}, status=404)
-
-    thread: Optional[discord.Thread] = None
-    starter_message_id: Optional[int] = None
-    if thread_id:
-        try:
-            resolved = bot.get_channel(int(thread_id)) or await bot.fetch_channel(int(thread_id))
-        except (ValueError, discord.NotFound, discord.Forbidden, discord.HTTPException):
-            return web.json_response({"error": "Thread not found"}, status=404)
-        if not isinstance(resolved, discord.Thread):
-            return web.json_response({"error": "Channel is not a thread"}, status=400)
-        if configured_channel_id and resolved.parent_id != configured_channel_id:
-            return web.json_response({"error": "Thread is outside the support channel"}, status=403)
-        thread = resolved
-    else:
-        if not configured_channel_id:
-            return web.json_response({"error": "Support channel is not configured"}, status=503)
-        if not starter_content or not thread_name:
-            return web.json_response({"error": "starterContent and threadName are required"}, status=400)
-        try:
-            parent = bot.get_channel(configured_channel_id) or await bot.fetch_channel(configured_channel_id)
-        except (discord.NotFound, discord.Forbidden, discord.HTTPException):
-            return web.json_response({"error": "Support channel not found"}, status=404)
-        if not isinstance(parent, discord.TextChannel):
-            return web.json_response({"error": "Support channel must be a text channel"}, status=400)
-        try:
-            starter = await parent.send(
-                starter_content,
-                allowed_mentions=discord.AllowedMentions.none(),
-            )
-            thread = await starter.create_thread(
-                name=thread_name[:100],
-                auto_archive_duration=resolve_archive_duration(1440),
-            )
-            starter_message_id = starter.id
-            match = re.search(r"^Chat ID: `([A-Za-z0-9-]{6,36})`$", starter_content, re.MULTILINE)
-            if match:
-                write_json("support-thread-" + match.group(1), {"id": thread.id})
-        except discord.Forbidden:
-            return web.json_response({"error": "SmokeBot is missing channel or thread permissions"}, status=403)
-        except discord.HTTPException as exc:
-            logger.exception("SmokeBot could not create a support-chat thread")
-            return web.json_response({"error": f"Discord rejected the thread request: {exc}"}, status=502)
-
-    if request.method == "PUT":
-        try:
-            ids = await sync_message(
-                thread, payload, bot.user.id, discord.AllowedMentions.none(),
-                read_json, write_json, discord.NotFound,
-            )
-        except LookupError:
-            return web.json_response({"error": "Original message pending"}, status=409)
-        except discord.Forbidden:
-            return web.json_response({"error": "Cannot update this support thread"}, status=403)
-        except discord.HTTPException:
-            logger.exception("Could not sync a support-chat message")
-            return web.json_response({"error": "Discord update failed"}, status=502)
-        return web.json_response({"ok": True, "messageIds": [str(item) for item in ids]})
-
-    if content:
-        try:
-            await thread.send(content, allowed_mentions=discord.AllowedMentions.none())
-        except discord.Forbidden:
-            return web.json_response({"error": "SmokeBot cannot send messages in this thread"}, status=403)
-        except discord.HTTPException as exc:
-            logger.exception("SmokeBot could not relay a support-chat message")
-            return web.json_response({"error": f"Discord rejected the message: {exc}"}, status=502)
-
-    return web.json_response(
-        {
-            "ok": True,
-            "threadId": str(thread.id),
-            "starterMessageId": str(starter_message_id or ""),
-        }
-    )
-
-
 def _script_api_bot_has_guild(guild_id: str) -> bool:
     try:
         guild_int = int(guild_id)
@@ -1568,10 +1377,8 @@ async def start_script_manager_api():
     app.router.add_get("/api/script-triggers/{guild_id}", script_api_get_triggers)
     app.router.add_put("/api/script-triggers/{guild_id}/{name}", script_api_upsert_trigger)
     app.router.add_delete("/api/script-triggers/{guild_id}/{name}", script_api_delete_trigger)
-    app.router.add_post("/api/support-chat/messages", support_chat_relay_message)
-    app.router.add_put("/api/support-chat/messages", support_chat_relay_message)
-
-    script_api_runner = web.AppRunner(app)
+    extensions.register_routes(app, bot)
+    script_api_runner = web.AppRunner(app, access_log=None)
     await script_api_runner.setup()
     hosts_raw = os.getenv("SCRIPT_MANAGER_API_HOST", "0.0.0.0,::").strip() or "0.0.0.0,::"
     hosts = [host.strip() for host in hosts_raw.split(",") if host.strip()]
@@ -2715,6 +2522,8 @@ async def run_script_trigger(
         )
 
     try:
+        if event_name == "message" and message and not message.webhook_id and not message.author.bot:
+            extensions.bind_helpers(globals_dict, message)
         # Use one shared namespace so top-level defs remain visible to
         # async tasks/functions created by user scripts.
         exec(code, globals_dict, globals_dict)
@@ -4065,6 +3874,12 @@ async def script_docs(interaction: discord.Interaction):
         ),
         inline=False,
     )
+    if extensions.helpers:
+        embed.add_field(
+            name="Extra helpers for human message triggers",
+            value=", ".join(f"`{key}`" for key in sorted(extensions.helpers))[:1024],
+            inline=False,
+        )
     embed.add_field(
         name="Thread helpers",
         value=(
@@ -4248,6 +4063,8 @@ async def dispatch_script_triggers_for_event(
 
 @bot.event
 async def on_message(message):
+    if extensions.skip_message(message):
+        return
     is_bot_message = message.author.bot
     is_self_message = bot.user and message.author.id == bot.user.id
     content_preview = (message.content or "").replace("\n", "\\n")[:240]
@@ -4291,6 +4108,9 @@ async def on_message(message):
             await dispatch_script_triggers_for_event(message.guild, event_name="message", message=message)
             await dispatch_script_triggers_for_event(message.guild, event_name="message_all", message=message)
             await dispatch_script_triggers_for_event(message.guild, event_name="reply", message=message)
+
+        if await extensions.before_snippets(message, snippets.get(gid, {})):
+            return
 
         if should_dispatch_prefix_snippets(
             is_bot_message=is_bot_message,

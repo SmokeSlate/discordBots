@@ -148,6 +148,29 @@ All helpers below return an `asyncio.Task` because the runtime wraps them with `
 - `set_channel_topic(topic)`: set the current text channel topic
 - `resolve_snippet(text)`: resolve snippet content through the bot's snippet system
 
+### Optional message helpers
+
+Run `/script docs` to see which helpers the operator enabled. Any trigger named by the guild can call these helpers on a human `message` event. Bots, webhooks and other event types do not receive them.
+
+To add a helper, install a trusted Python module in `SmokeBot/script_extensions/`. For example, save this as `greeter.py` and set `SMOKEBOT_SCRIPT_EXTENSIONS=greeter` before startup.
+
+```python
+async def greet(message, greeting):
+    return f"{greeting}, {message.author.display_name}!"
+
+message_helpers = {"greet": greet}
+```
+
+A script can now use `await reply(await greet("Hi"))` inside its async entry point. SmokeBot supplies the current Discord message. Keep helper names unique and avoid built-ins and existing globals. To enable multiple modules, separate their names with commas.
+
+Modules run with the bot's privileges. Only install code the host operator trusts. A module can define any of these hooks.
+
+- `register_routes(app, bot)` adds aiohttp routes at startup. Authenticate each callback and validate its input.
+- `skip_message(message)` returns true to skip all handling, for example when another client owns a channel.
+- `async before_snippets(message, snippets)` runs after trigger dispatch. Return true to consume the message before ordinary snippets run.
+
+With no modules enabled, SmokeBot registers no extension routes or helpers. The script editor cannot select modules. Validate permissions inside each privileged helper, even if the calling script checks them too.
+
 ### Moderation helpers
 
 - `kick_member(member_id, reason='No reason provided')`
@@ -230,3 +253,41 @@ async def main():
 
 __script_async_entry__ = main()
 ```
+
+### MBF Tools support commands
+
+Use the dedicated MBF Tools bot for player requests. It registers slash commands in the support server. No message script is needed.
+
+| Command | What staff can request |
+| --- | --- |
+| `/diagnostic`, `/screenshot`, `/recording` | A diagnostic log, screenshot or 15-second recording |
+| `/app-version` | A private version check. Supply a five-character log code outside linked web chats. |
+| `/songs` | List songs, read map info, add a BeatSaver map by ID or remove a folder |
+| `/playlists` | List playlists, read tracks, add a BeatSaver playlist by ID or remove a file |
+| `/config` | List configs, read settings or edit an existing switch or small integer |
+| `/versions`, `/switch-version`, `/unmod` | Check or change the Beat Saber installation |
+
+Staff need Manage Messages for every command outside linked web chats and for all game and library requests. The bot also accepts `/library` and `!logcode` for compatibility. A shared channel exposes the request link and any posted response to everyone who can read it. Use an invited private ticket for sensitive issues.
+
+Set the following environment variables on both processes. Use numeric IDs separated by commas. Empty lists disable Discord-only requests.
+
+- `SUPPORT_GUILD_ID` selects one server.
+- `SUPPORT_CHAT_CHANNEL_ID` points to the private web chat parent. Only verified player threads relay messages to the website.
+- `SUPPORT_COMMAND_CHANNEL_IDS` lists help channels. Public threads and the text chat of a voice channel are supported.
+- `SUPPORT_TICKET_CHANNEL_IDS` lists ticket parents. Invite MBF Tools to the individual private thread. Requests in the parent are blocked.
+
+Grant MBF Tools View Channel, Read Message History, Attach Files and the relevant Send Messages or Send Messages in Threads permissions. The bot needs no voice access or Manage Threads. Keep the existing web bridge permissions.
+
+Upgrade the gateway first. Keep `SMOKEBOT_SCRIPT_EXTENSIONS=mbf` on SmokeBot and share the private directory for `discord_logs.sqlite3` with MBF Tools. The gateway sends new submissions to the dedicated client's loopback endpoint. Old links retain their original sender. Do not expose that endpoint publicly. Pending deliveries stay claimed after timeouts. SQLite stores the routing information and delivery state without the player's response text.
+
+The extension skips the saved `!logcode` trigger across the support server once the channel lists and dedicated owner are configured. Other servers can keep their scripts. On legacy installations, the optional helpers `await diagnostic_request()` and `await mbf_request("config-read", "Demo.json")` still work with the support guild configured. Never paste file contents or credentials into a request.
+
+The sample service expects SUPPORT_BOT_ID, SUPPORT_GUILD_ID, SUPPORT_CHAT_CHANNEL_ID and LEGACY_BOT_ID in /etc/mbf-support/ids. Set its user and working directory to match the bot installation. Keep local IDs and credentials out of Git.
+
+### Beat Saber installation requests
+
+- `/versions` asks for the installed build and available versions.
+- `/switch-version version:1.40.8` requests a supported version. Use a full build like `1.40.8_7379` to resolve ambiguity.
+- `/unmod` asks the player to return to the official game.
+
+The player must confirm removal and reinstall the official game from the Meta Store. Setup for a different modded build requires another confirmation and a supported installation path. The player can check the same link again after reinstalling and choose when to send one reviewed status update.
