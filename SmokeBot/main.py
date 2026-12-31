@@ -3084,6 +3084,63 @@ async def create_ticket_menu(interaction: discord.Interaction):
     await interaction.channel.send(embed=embed, view=view)
     await interaction.followup.send("✅ Ticket menu posted.", ephemeral=True)
 
+class ListPages(discord.ui.View):
+    def __init__(self, pages):
+        super().__init__(timeout=900)
+        self.pages = pages
+        self.index = 0
+        self.previous.disabled = True
+
+    async def move(self, interaction, delta):
+        self.index = max(0, min(self.index + delta, len(self.pages) - 1))
+        self.previous.disabled = self.index == 0
+        self.following.disabled = self.index == len(self.pages) - 1
+        await interaction.response.edit_message(embed=self.pages[self.index], view=self)
+
+    @discord.ui.button(label="Previous")
+    async def previous(self, interaction, button):
+        await self.move(interaction, -1)
+
+    @discord.ui.button(label="Next")
+    async def following(self, interaction, button):
+        await self.move(interaction, 1)
+
+
+def pack_lines(lines, limit, separator="\n"):
+    chunk = ""
+    for line in lines:
+        line = line[:limit]
+        if chunk and len(chunk) + len(separator) + len(line) > limit:
+            yield chunk
+            chunk = ""
+        chunk = chunk + separator + line if chunk else line
+    if chunk:
+        yield chunk
+
+
+async def send_list_pages(interaction, pages):
+    if len(pages) == 1:
+        return await interaction.response.send_message(embed=pages[0], ephemeral=True)
+    for number, page in enumerate(pages, 1):
+        page.set_footer(text=f"Page {number} of {len(pages)}")
+    await interaction.response.send_message(embed=pages[0], view=ListPages(pages), ephemeral=True)
+
+
+async def send_paginated_embed(interaction, source):
+    """Paginate field-only lists, reserving room for the page footer."""
+    pages = [discord.Embed(title=source.title, color=source.color)]
+    count = 0
+    for field in source.fields:
+        name = field.name[:256] or "-"
+        value = field.value[:1024] or "-"
+        if count == 25 or len(pages[-1]) + len(name) + len(value) > 5960:
+            pages.append(discord.Embed(title=source.title, color=source.color))
+            count = 0
+        pages[-1].add_field(name=name, value=value, inline=field.inline)
+        count += 1
+    await send_list_pages(interaction, pages)
+
+
 @bot.tree.command(name="ticketstats", description="View ticket statistics")
 async def ticket_stats(interaction: discord.Interaction):
     if not has_mod_permissions_or_override(interaction):
@@ -3104,17 +3161,17 @@ async def ticket_stats(interaction: discord.Interaction):
         cat_key = t['category']
         categories_count[cat_key] = categories_count.get(cat_key, 0) + 1
 
-    category_text = ""
+    category_lines = []
     for cat_key, count in categories_count.items():
         label = ticket_categories.get(cat_key, {}).get("label", cat_key)
-        category_text += f"{label}: {count}\n"
+        category_lines.append(f"{label}: {count}")
 
     embed = discord.Embed(title="🎫 Ticket Statistics", color=discord.Color.blue())
     embed.add_field(name="📊 Overview", value=f"**Total Tickets:** {total_tickets}\n**Open:** {open_tickets}\n**Closed:** {closed_tickets}", inline=False)
-    if category_text:
+    for category_text in pack_lines(category_lines, 1024):
         embed.add_field(name="📋 By Category", value=category_text, inline=False)
 
-    await interaction.response.send_message(embed=embed, ephemeral=True)
+    await send_paginated_embed(interaction, embed)
 
 @bot.tree.command(name="listtickets", description="List all open tickets")
 async def list_tickets(interaction: discord.Interaction):
@@ -3143,15 +3200,11 @@ async def list_tickets(interaction: discord.Interaction):
     if not open_tickets:
         return await interaction.response.send_message("✅ No open tickets found!", ephemeral=True)
 
-    embed = discord.Embed(
-        title="🎫 Open Tickets",
-        description="\n\n".join(open_tickets[:10]),
-        color=discord.Color.green()
-    )
-    if len(open_tickets) > 10:
-        embed.set_footer(text=f"Showing 10 of {len(open_tickets)} open tickets")
-
-    await interaction.response.send_message(embed=embed, ephemeral=True)
+    pages = [
+        discord.Embed(title="🎫 Open Tickets", description=text, color=discord.Color.green())
+        for text in pack_lines(open_tickets, 4096, separator="\n\n")
+    ]
+    await send_list_pages(interaction, pages)
 
 # Category management
 @bot.tree.command(name="addticketcategory", description="Add a new ticket category")
@@ -3189,7 +3242,7 @@ async def list_ticket_categories(interaction: discord.Interaction):
     for k, v in ticket_categories.items():
         name = f"{(v.get('emoji')+' ') if v.get('emoji') else ''}{v.get('label', k)} (`{k}`)"
         embed.add_field(name=name, value=v.get("desc", ""), inline=False)
-    await interaction.response.send_message(embed=embed, ephemeral=True)
+    await send_paginated_embed(interaction, embed)
 
 # =====================================================
 # Giveaway Command
@@ -3449,7 +3502,7 @@ async def list_snippets(interaction: discord.Interaction):
         label = "(Dynamic)" if data.get("dynamic") else "(Static)"
         preview = data["content"][:50] + "..." if len(data["content"]) > 50 else data["content"]
         embed.add_field(name=f"!{trig} {label}", value=preview or "-", inline=False)
-    await interaction.response.send_message(embed=embed, ephemeral=True)
+    await send_paginated_embed(interaction, embed)
 
 
 # =====================================================
@@ -3625,7 +3678,7 @@ async def list_autoreplies(interaction: discord.Interaction):
             inline=False,
         )
 
-    await interaction.response.send_message(embed=embed, ephemeral=True)
+    await send_paginated_embed(interaction, embed)
 
 
 @app_commands.describe(
@@ -3985,7 +4038,7 @@ async def list_script_triggers(interaction: discord.Interaction):
             summary += f"\nCode: {preview}..."
         embed.add_field(name=name, value=summary, inline=False)
 
-    await interaction.response.send_message(embed=embed, ephemeral=True)
+    await send_paginated_embed(interaction, embed)
 
 
 @script_group.command(name="enable", description="Enable a script trigger")
@@ -4481,12 +4534,11 @@ async def list_pins(interaction: discord.Interaction):
     if not channel_pins:
         return await interaction.response.send_message("❌ No pinned messages in this channel!", ephemeral=True)
 
-    embed = discord.Embed(
-        title="📌 Pinned Messages in this Channel",
-        description="\n".join(channel_pins),
-        color=discord.Color.blue()
-    )
-    await interaction.response.send_message(embed=embed, ephemeral=True)
+    pages = [
+        discord.Embed(title="📌 Pinned Messages in this Channel", description=text, color=discord.Color.blue())
+        for text in pack_lines(channel_pins, 4096)
+    ]
+    await send_list_pages(interaction, pages)
 
 # =====================================================
 # Reaction Roles
